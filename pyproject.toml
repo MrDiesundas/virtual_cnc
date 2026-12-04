@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "virtual-cnc"
+dynamic = ["version"]
+description = "MASSO-style CNC control screen that drives a SolidCraft machine model"
+requires-python = ">=3.11"
+dependencies = []  # standard library only
+
+[project.scripts]
+virtual-cnc = "virtual_cnc.cnc_control:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "virtual_cnc.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]

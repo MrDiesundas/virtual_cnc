@@ -1,0 +1,108 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from virtual_cnc.cnc_settings import (
+    SETTINGS_FILE,
+    CncSettings,
+    load_settings,
+    save_orientation,
+    save_work_offset,
+    set_ini_value,
+)
+
+
+def write_settings(text: str) -> Path:
+    path = Path(tempfile.mkdtemp()) / "cnc_settings.ini"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+class SettingsTests(unittest.TestCase):
+    def test_project_settings_file(self) -> None:
+        settings = load_settings(SETTINGS_FILE)
+        self.assertEqual(
+            (settings.rapid_feed, settings.default_feed, settings.home_x, settings.home_y, settings.home_z),
+            (5000, 2500, 0, 0, 0),
+        )
+
+    def test_release_default_settings(self) -> None:
+        default = Path(__file__).resolve().parents[1] / "packaging" / "cnc_settings.default.ini"
+        settings = load_settings(default, limits=None)
+        self.assertTrue((SETTINGS_FILE.parent / settings.model).is_file(), settings.model)
+        self.assertEqual(settings.work_offset, (239.2, 101.0617, -230.216))
+
+    def test_values_and_inline_comments(self) -> None:
+        path = write_settings(
+            "[feed]\nrapid_feed_mm_per_min = 4000  # fast\ndefault_feed_mm_per_min = 120\n"
+            "[home]\nx_mm = 25.5\n"
+        )
+        self.assertEqual(load_settings(path), CncSettings(4000, 120, 25.5))
+
+    def test_missing_values_use_defaults(self) -> None:
+        self.assertEqual(load_settings(write_settings("[home]\nx_mm = 10\n")).rapid_feed, 5000)
+
+    def test_bad_values(self) -> None:
+        for text, expected in {
+            "[home]\nx_mm = 101\n": "x_mm",
+            "[home]\ny_mm = -1\n": "y_mm",
+            "[home]\ny_mm = 81\n": "y_mm",
+            "[home]\nz_mm = 1\n": "z_mm",
+            "[home]\nz_mm = -101\n": "z_mm",
+            "[feed]\nrapid_feed_mm_per_min = 0\n": "rapid_feed",
+            "[feed]\ndefault_feed_mm_per_min = fast\n": "must be a number",
+        }.items():
+            with self.subTest(text=text), self.assertRaises(ValueError) as raised:
+                load_settings(write_settings(text))
+            self.assertIn(expected, str(raised.exception))
+
+    def test_orientation(self) -> None:
+        path = write_settings("[screen]\norientation = Portrait\n")
+        self.assertEqual(load_settings(path).orientation, "portrait")
+        with self.assertRaises(ValueError):
+            load_settings(write_settings("[screen]\norientation = upside\n"))
+
+    def test_save_orientation_keeps_comments(self) -> None:
+        path = write_settings("# keep me\n[home]\nx_mm = 5\n")
+        save_orientation(path, "portrait")
+        self.assertEqual(load_settings(path), CncSettings(home_x=5, orientation="portrait"))
+        save_orientation(path, "landscape")
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("# keep me", text)
+        self.assertEqual(text.count("orientation ="), 1)
+        self.assertEqual(load_settings(path).orientation, "landscape")
+
+    def test_work_offset_round_trip(self) -> None:
+        path = write_settings("[feed]\nrapid_feed_mm_per_min = 4000\n\n[home]\n# top\nz_mm = -40\n")
+        save_work_offset(path, (1.5, -2.25, 30))
+        settings = load_settings(path)
+        self.assertEqual(settings.work_offset, (1.5, -2.25, 30))
+        self.assertEqual((settings.rapid_feed, settings.home_z), (4000, -40))
+        save_work_offset(path, (0, 0, 10))
+        text = path.read_text(encoding="utf-8")
+        self.assertEqual(text.count("g54_z_mm"), 1)
+        self.assertIn("# top", text)
+        self.assertEqual(load_settings(path).work_offset, (0, 0, 10))
+
+    def test_model(self) -> None:
+        self.assertEqual(load_settings(write_settings("[home]\nx_mm = 1\n")).model, "cnc_cpl.sc")
+        path = write_settings("[machine]\nmodel = optimill_f20_cpl.sc\n")
+        self.assertEqual(load_settings(path).model, "optimill_f20_cpl.sc")
+        with self.assertRaises(ValueError):
+            load_settings(write_settings("[machine]\nmodel = machine.obj\n"))
+
+    def test_home_check_can_be_left_to_the_caller(self) -> None:
+        path = write_settings("[home]\nx_mm = 300\n")
+        self.assertEqual(load_settings(path, limits=None).home_x, 300)
+        with self.assertRaises(ValueError):
+            load_settings(path)
+
+    def test_set_value_in_existing_section(self) -> None:
+        path = write_settings("[home]\nx_mm = 1\n\n[feed]\nrapid_feed_mm_per_min = 4000\n")
+        set_ini_value(path, "home", "y_mm", "7")
+        settings = load_settings(path)
+        self.assertEqual((settings.home_x, settings.home_y, settings.rapid_feed), (1, 7, 4000))
+
+
+if __name__ == "__main__":
+    unittest.main()

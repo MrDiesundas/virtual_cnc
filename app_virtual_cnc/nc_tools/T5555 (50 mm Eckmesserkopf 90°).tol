@@ -1,0 +1,27 @@
+[Tool]
+Type=0
+Name=50 mm Eckmesserkopf 90°
+ExecM=
+Comment=
+Number=5555
+Place=0
+LifeTime=0
+CuttingSpeed=0
+CuttingFeed=0
+CorrX=0
+FreeLength=50
+FluteDiameter=50
+Angle=0
+CuttingLength=8
+TotalLength=90
+SpindleSpeed=0
+MaxSpindleSpeed=0
+FeedRate=500
+Teeth=0
+FeedRateZ=250
+Free=0
+ShankDiameter=32
+TipDiameter=50
+InnerDiameter=45
+FluteLength=20
+BevelLength=10

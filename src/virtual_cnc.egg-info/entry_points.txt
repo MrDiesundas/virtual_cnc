@@ -1,0 +1,2 @@
+[console_scripts]
+virtual-cnc = virtual_cnc.cnc_control:main

@@ -1,0 +1,27 @@
+[Tool]
+Type=0
+Name=3D-Taster Kugel 4,00 mm
+ExecM=
+Comment=Messtaster fuer die Simulation (Kontakt-Set "probe" in cnc_cpl.sc)
+Number=99
+Place=0
+LifeTime=0
+CuttingSpeed=0
+CuttingFeed=0
+CorrX=0
+FreeLength=30
+FluteDiameter=4
+Angle=0
+CuttingLength=0
+TotalLength=60
+SpindleSpeed=0
+MaxSpindleSpeed=0
+FeedRate=300
+Teeth=0
+FeedRateZ=300
+Free=0
+ShankDiameter=10
+TipDiameter=4
+InnerDiameter=0
+FluteLength=0
+BevelLength=0

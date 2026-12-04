@@ -1,0 +1,27 @@
+[Tool]
+Type=0
+Name=12 mm Schaftfräser
+ExecM=
+Comment=ähnl. ~~Hoffmann-Bestellnr.19 1320
+Number=120
+Place=0
+LifeTime=0
+CuttingSpeed=100
+CuttingFeed=0.05
+CorrX=0
+FreeLength=30
+FluteDiameter=12
+Angle=0
+CuttingLength=22
+TotalLength=72
+SpindleSpeed=800
+MaxSpindleSpeed=800
+FeedRate=177
+Teeth=2
+FeedRateZ=33
+Free=0
+ShankDiameter=12
+TipDiameter=12
+InnerDiameter=0
+FluteLength=30
+BevelLength=15

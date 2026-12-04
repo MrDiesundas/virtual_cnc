@@ -1,0 +1,27 @@
+[Tool]
+Type=0
+Name=6,00 mm Schaftfräser
+ExecM=
+Comment=ähnl. ~~Hoffmann-Bestellnr.19 1320
+Number=60
+Place=0
+LifeTime=0
+CuttingSpeed=100
+CuttingFeed=0.019
+CorrX=0
+FreeLength=25
+FluteDiameter=6
+Angle=0
+CuttingLength=13
+TotalLength=57
+SpindleSpeed=3000
+MaxSpindleSpeed=3000
+FeedRate=171
+Teeth=3
+FeedRateZ=86
+Free=0
+ShankDiameter=6
+TipDiameter=6
+InnerDiameter=0
+FluteLength=15
+BevelLength=4
