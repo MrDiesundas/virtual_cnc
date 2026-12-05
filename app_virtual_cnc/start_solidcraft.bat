@@ -4,7 +4,7 @@ rem Start SolidCraft in remote-control mode with the CNC model.
 rem
 rem CNC_Control calls this file when you click "Start / Connect SolidCraft" and
 rem no SolidCraft is running yet. It passes the control port as the first
-rem argument and the model ([machine] model in cnc_settings.ini) as the second.
+rem argument and the model ([machine] model in cnc_settings_3axis.ini or _5axis.ini) as the second.
 rem You can also double-click it: it then uses port 27878 and optimill_f20_cpl.sc.
 rem
 rem If SolidCraft is installed somewhere else, change the next line.

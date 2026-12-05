@@ -1,0 +1,27 @@
+[Tool]
+Type=0
+Name=9,50 mm Spiralbohrer HSS
+ExecM=
+Comment=Bohrer DIN 338, Spitzenwinkel 118 Grad, 60 mm Ausspannlaenge (Halter frei ueber work_piece_2)
+Number=95
+Place=0
+LifeTime=0
+CuttingSpeed=48
+CuttingFeed=0.08
+CorrX=0
+FreeLength=60
+FluteDiameter=9.5
+Angle=118
+CuttingLength=81
+TotalLength=125
+SpindleSpeed=1600
+MaxSpindleSpeed=1600
+FeedRate=120
+Teeth=2
+FeedRateZ=120
+Free=0
+ShankDiameter=9.5
+TipDiameter=0
+InnerDiameter=0
+FluteLength=81
+BevelLength=3

@@ -3,9 +3,10 @@ import unittest
 from pathlib import Path
 
 from virtual_cnc.cnc_settings import (
-    SETTINGS_FILE,
+    MACHINE_MODELS,
     CncSettings,
     load_settings,
+    save_machine,
     save_orientation,
     save_work_offset,
     set_ini_value,
@@ -19,18 +20,28 @@ def write_settings(text: str) -> Path:
 
 
 class SettingsTests(unittest.TestCase):
-    def test_project_settings_file(self) -> None:
-        settings = load_settings(SETTINGS_FILE)
-        self.assertEqual(
-            (settings.rapid_feed, settings.default_feed, settings.home_x, settings.home_y, settings.home_z),
-            (5000, 2500, 0, 0, 0),
-        )
-
     def test_release_default_settings(self) -> None:
-        default = Path(__file__).resolve().parents[1] / "packaging" / "cnc_settings.default.ini"
-        settings = load_settings(default, limits=None)
-        self.assertTrue((SETTINGS_FILE.parent / settings.model).is_file(), settings.model)
-        self.assertEqual(settings.work_offset, (239.2, 101.0617, -230.216))
+        app_folder = Path(__file__).resolve().parents[1] / "app_virtual_cnc"  # what a release ships
+        expected = {"3axis": (239.2, 101.0617, -230.216, 0.0, 0.0),
+                    "5axis": (351.696, 74.068, -195.216, 0.0, 0.0)}
+        for machine, offset in expected.items():
+            settings = load_settings(app_folder / f"cnc_settings_{machine}.ini")
+            self.assertEqual(
+                (settings.rapid_feed, settings.default_feed, settings.home_x, settings.home_y, settings.home_z),
+                (5000, 2500, 0, 0, 0))
+            self.assertEqual(settings.model, MACHINE_MODELS[machine])
+            self.assertTrue((app_folder / settings.model).is_file(), settings.model)
+            self.assertEqual(settings.work_offset, offset)
+
+    def test_machine_and_screen_in_the_app_config(self) -> None:
+        path = Path(tempfile.mkdtemp()) / "cnc_control.ini"
+        save_machine(path, "5axis")
+        save_orientation(path, "landscape")
+        save_machine(path, "3axis")
+        from virtual_cnc.app_paths import read_app_config
+        self.assertEqual(read_app_config(path), ("3axis", "landscape"))
+        with self.assertRaises(ValueError):
+            save_machine(path, "4axis")
 
     def test_values_and_inline_comments(self) -> None:
         path = write_settings(
@@ -38,6 +49,18 @@ class SettingsTests(unittest.TestCase):
             "[home]\nx_mm = 25.5\n"
         )
         self.assertEqual(load_settings(path), CncSettings(4000, 120, 25.5))
+
+    def test_byte_order_mark_is_accepted(self) -> None:
+        # Notepad and PowerShell may save UTF-8 with a BOM
+        path = Path(tempfile.mkdtemp()) / "cnc_settings.ini"
+        path.write_text("[home]\nx_mm = 10\n", encoding="utf-8-sig")
+        self.assertEqual(load_settings(path).home_x, 10)
+        set_ini_value(path, "home", "y_mm", "20")
+        self.assertEqual(load_settings(path).home_y, 20)
+        config = path.with_name("cnc_control.ini")
+        config.write_text("[machine]\ntype = 5axis\n", encoding="utf-8-sig")
+        from virtual_cnc.app_paths import read_app_config
+        self.assertEqual(read_app_config(config)[0], "5axis")
 
     def test_missing_values_use_defaults(self) -> None:
         self.assertEqual(load_settings(write_settings("[home]\nx_mm = 10\n")).rapid_feed, 5000)
@@ -80,13 +103,15 @@ class SettingsTests(unittest.TestCase):
         path = write_settings("[feed]\nrapid_feed_mm_per_min = 4000\n\n[home]\n# top\nz_mm = -40\n")
         save_work_offset(path, (1.5, -2.25, 30))
         settings = load_settings(path)
-        self.assertEqual(settings.work_offset, (1.5, -2.25, 30))
+        self.assertEqual(settings.work_offset, (1.5, -2.25, 30, 0, 0))
         self.assertEqual((settings.rapid_feed, settings.home_z), (4000, -40))
         save_work_offset(path, (0, 0, 10))
         text = path.read_text(encoding="utf-8")
         self.assertEqual(text.count("g54_z_mm"), 1)
         self.assertIn("# top", text)
-        self.assertEqual(load_settings(path).work_offset, (0, 0, 10))
+        self.assertEqual(load_settings(path).work_offset, (0, 0, 10, 0, 0))
+        save_work_offset(path, (0, 0, 10, -50, 120))
+        self.assertEqual(load_settings(path).work_offset, (0, 0, 10, -50, 120))
 
     def test_model(self) -> None:
         self.assertEqual(load_settings(write_settings("[home]\nx_mm = 1\n")).model, "cnc_cpl.sc")

@@ -9,13 +9,16 @@ a SolidCraft machine model: jog, run NC programs, tool change, probing.
 src/virtual_cnc/     the Python package (cnc_control.py = GUI, nc_interpreter.py,
                      cnc_settings.py, tool_table.py, app_paths.py, joint_control.py)
 tests/               unit tests (+ default.nc as test data)
-app_virtual_cnc/     the app folder: exactly what a release contains, minus the exe
-  cnc_settings.ini, optimill_f20_cpl.sc, start_solidcraft.bat,
+app_virtual_cnc/     the defaults: exactly what a release ships in defaults\ (edit
+  cnc_settings_3axis.ini, cnc_settings_5axis.ini,   defaults for users here)
+  optimill_f20_cpl.sc, optimill_f20_5axis_cpl.sc, start_solidcraft.bat,
   nc_programms/      NC programs (subfolders too)
   nc_tools/          tool files of the tools in the model (*.tol, *.txt)
+dev_install/         not in git: a Python start uses it like an unzipped release
+  defaults/          refreshed from app_virtual_cnc at every start
 machine_cad/         CAD sources, never shipped (BF20 obj/FCStd, spindle, and
   cnc_cpl/           the small test machine: cnc_cpl.sc with its linked part files)
-packaging/           CNC_Control.spec, build_release.ps1, cnc_settings.default.ini
+packaging/           CNC_Control.spec, build_release.ps1, copy_defaults.ps1
 releases/            built releases (CNC_Control_<version>\ and .zip)
 build/               PyInstaller work files
 OLD/                 archive
@@ -38,10 +41,21 @@ Start the GUI and run the tests:
 .\.venv\Scripts\python.exe -m unittest discover -s tests
 ```
 
-During development the app uses the files in `app_virtual_cnc\` (it looks for that
-folder above the code). Probing and the ZERO buttons write into
-`app_virtual_cnc\cnc_settings.ini`; releases get `packaging\cnc_settings.default.ini`
-instead, so your test offsets are not shipped. Change defaults for users there.
+A Python start behaves like the released exe. The app folder is `dev_install\` in
+the project (not in git). At every start its `defaults\` is refreshed from
+`app_virtual_cnc\` (new and changed files copied, removed ones removed), as if a new
+release had been unzipped over it. Then the same rules as in a release bring the
+defaults into the work folder, which for Python starts is
+`%USERPROFILE%\VirtualCNC_dev` (a release uses `%USERPROFILE%\VirtualCNC`, so tests
+never touch an installed release's files). So:
+
+- `app_virtual_cnc\` holds only defaults: change what users get there (settings,
+  programs, tools, models). Never work in it; SolidCraft should open the models
+  from the work folder.
+- Your test settings (G54 from probing and ZERO) are in the work folder and are
+  never shipped.
+- The 5-axis model in `app_virtual_cnc\` is a copy of
+  `cad\optimill_f20_5axis_cpl.sc`: copy it again after changing the CAD one.
 
 SolidCraft must be installed at `C:\Program Files\SolidCraft\solidcraft.exe`
 (set in `start_solidcraft.bat`).
@@ -58,12 +72,84 @@ SolidCraft must be installed at `C:\Program Files\SolidCraft\solidcraft.exe`
    powershell -ExecutionPolicy Bypass -File packaging\build_release.ps1
    ```
 
-   It runs the tests, builds `CNC_Control.exe`, copies `app_virtual_cnc\` to
-   `releases\CNC_Control_<version>\` with the exe and the default settings, and zips
-   it. `-NoZip` skips the zip, `-Force` replaces an existing release folder.
+   It runs the tests, builds `CNC_Control.exe`, puts the files of `app_virtual_cnc\`
+   with the default settings into `releases\CNC_Control_<version>\defaults\` (see
+   `packaging\copy_defaults.ps1`), adds the exe and `CHANGELOG.md`, and zips it.
+   `-NoZip` skips the zip, `-Force` replaces an existing release folder.
 
-The exe uses its own folder (it lies next to `nc_programms\`). SolidCraft must be
-installed on the target PC.
+The exe uses its own folder as the app folder. SolidCraft must be installed on the
+target PC.
+
+## App folder, work folder, machine
+
+- **App folder**: where the exe lies (development: `dev_install\`). It holds only
+  what a release brings: the exe, `CHANGELOG.md` and `defaults\`. An update may
+  replace it as a whole.
+- **Work folder**, fixed: `%USERPROFILE%\VirtualCNC` (`C:\Users\<name>\VirtualCNC`;
+  Python starts: `VirtualCNC_dev`). The user's files: both settings files, the models,
+  `start_solidcraft.bat`, `nc_programms\`, `nc_tools\`, `cnc_control.log`,
+  `defaults_installed.json`, `backup\` and `cnc_control.ini` (the F1 choices:
+  `[machine] type` 3axis / 5axis and `[screen] orientation`). Visible in Explorer,
+  writable without admin rights, per Windows user, not synced by OneDrive. F1 SETUP
+  shows it; **Open** shows it in Windows Explorer.
+- **First start** (the work folder does not exist): it is created, the files a
+  release up to 1.5.0 kept next to the exe (`cnc_settings*.ini`, `*.sc`,
+  `start_solidcraft.bat`, `nc_programms\`, `nc_tools\`) are copied into it (never
+  moved, never overwriting), and then the defaults fill in the rest. An older
+  `cnc_settings.ini` becomes `cnc_settings_3axis.ini`, so the user's G54 is kept.
+- **Machine** (F1 toggle 3 axis / 5 axis): each has its own settings file in the work
+  folder, `cnc_settings_3axis.ini` and `cnc_settings_5axis.ini`, with its own G54,
+  home and model (`optimill_f20_cpl.sc` / `optimill_f20_5axis_cpl.sc`). Switching
+  restarts the control. When it connects to a running SolidCraft, it shows the
+  machine's model if it is open there (it compares the file path), else opens it in
+  a new tab; a SolidCraft it starts opens that model.
+
+## Defaults and upgrades
+
+A release contains only `CNC_Control.exe`, `CHANGELOG.md` and `defaults\`. At every
+start the app copies the files of `defaults\` (settings, start script, models, NC
+programs, tool files) into the work folder, where the user works with them
+(`src\virtual_cnc\user_files.py`):
+
+| The user's file | What happens |
+|---|---|
+| missing, never copied | copied from `defaults\` |
+| unchanged, and `defaults\` has a newer one | replaced by the newer default |
+| changed by the user | kept; the status line says once that a newer default exists, F1 lists all files that differ from `defaults\` |
+| deleted by the user | stays deleted |
+
+**Restore defaults** (F1 SETUP): lists the files of the work folder that differ from
+`defaults\` or are missing. Nothing is ticked; the user ticks files and must confirm
+a warning (default answer No). Each chosen file's current version is moved to
+`backup\<date_time>\` in the work folder, then the default is copied in, and the
+control restarts. Restored files follow newer defaults again. A model that is open in
+SolidCraft (its `.~<name>.lock` file exists) is not restored: close it there first.
+
+**Reset all to defaults** (F1 SETUP): the same for every changed or missing default
+file at once, after a warning that lists them (default answer No). The user's own
+extra files (e.g. their NC programs) stay. A completely fresh start: close the
+control, rename or delete the work folder, start again.
+
+`defaults_installed.json` in the work folder records what was copied. To upgrade,
+unzip the new release over the old folder (or into a new one): it only brings the
+exe, the changelog and `defaults\`; the work folder is not touched. Files from a release before 1.6.0 (no `defaults\` yet) count as
+changed by the user, so nothing is overwritten. Settings that a newer version adds
+use their built-in default while the user's settings file lacks them.
+
+Try it in Python without building a release:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\copy_defaults.ps1 -Target C:\Temp\cnc_test
+.\.venv\Scripts\python.exe -m virtual_cnc --data C:\Temp\cnc_test
+```
+
+`--data <folder>` makes any folder the app folder and `<folder>\user` the work
+folder (the exe takes it too); its `defaults\` is then left as it is, so you can
+simulate an older or a newer release: change files in `C:\Temp\cnc_test\user` or
+in `C:\Temp\cnc_test\defaults` and start again. To simulate an upgrade from 1.5.0,
+put 1.5.0 files (`cnc_settings.ini`, `nc_programms\`, ...) into `C:\Temp\cnc_test`
+and delete `user\`. Without `--data`, a Python start uses `dev_install\` and
+`%USERPROFILE%\VirtualCNC_dev` (see Development).
 
 ## Virtual CNC control
 
@@ -72,7 +158,7 @@ starts one if none answers), jogs the X, Y and Z axes, and runs an NC program bl
 by block, driving the `x-axis`, `y-axis` and `z-axis` slider joints in real time at
 the programmed feed rate.
 
-**App folder:** `cnc_settings.ini`, the SolidCraft model, `start_solidcraft.bat`,
+**Work folder:** the settings files, the SolidCraft models, `start_solidcraft.bat`,
 the NC programs in `nc_programms\` (subfolders too; listed on the Program page, and
 the folder the open and save dialogs start in) and the tool files in `nc_tools\`
 (`*.tol`, `*.txt`; not subfolders).
@@ -80,12 +166,15 @@ the folder the open and save dialogs start in) and the tool files in `nc_tools\`
 `joint_control.py` is the first single-axis test app (X only, small test machine);
 it is no longer used by the GUI except for its control-channel client.
 
-The interpreter (`nc_interpreter.py`) follows RS-274/NGC G-code for X, Y and Z
-(a block with several axes moves in a straight line at the path feed):
-G0 (rapid), G1 with F in units per minute, G2/G3 arcs (I/J centre offsets,
+The interpreter (`nc_interpreter.py`) follows RS-274/NGC G-code for X, Y and Z and
+the rotary axes A and B (a block with several axes moves in a straight line at the
+path feed): G0 (rapid), G1 with F in units per minute, G2/G3 arcs (I/J centre offsets,
 full circles when the end point equals the start; XY plane; a Z word makes
 a helix and P sets the number of turns), G38.2/G38.3 (probe), G4 P (seconds),
-G20/G21, G90/G91, M2/M30, comments, `%` and `/` block delete. The whole program
+G10 L2 P1 (set G54), G20/G21, G90/G91, M2/M30, comments, `%` and `/` block delete.
+A and B are in degrees: with X/Y/Z in the same block F is the speed along the X/Y/Z
+path and A/B follow; a move of A/B alone runs at F (G0: the rapid feed) in degrees per
+minute. They are not allowed in G2/G3 or G38 blocks. The whole program
 is checked first: errors and moves outside the travel stop it before it starts.
 
 The screen is laid out like a MASSO G3 control: F1 SETUP (connect, settings),
@@ -97,13 +186,12 @@ is held, jog feed 1-100 % of G00, X/Y/Z +/- buttons, HOME held 3 s, probe lamp a
 probing cycles), F4 TOOLS & OFFSETS (tool table from `tools\` and the CAD
 model; load a tool), F5 (not simulated) and F6 LOAD FILE (file list and editor).
 Two screen layouts, switched on F1 SETUP (saved as `[screen] orientation` in
-`cnc_settings.ini`):
+`cnc_control.ini`; an older settings file's value is used until then):
 - **side** (default): a fixed 600 x 784 px panel (750 x 980 screen pixels at 125 %)
   in the top left corner of the screen, so the SolidCraft window fits beside it. Made for 1920 x 1080 at 125 %
-  scaling (Tk works in 1536 x 864 there): the DRO over the full width, below it the
-  toolpath view left and feed, spindle / machine, note and the program or jog panel
-  right; fonts at 85 %, short tab names, F4 shows the essential tool columns, F6 the
-  file list above the editor.
+  scaling (Tk works in 1536 x 864 there): the same arrangement as landscape in two
+  equal columns, with a narrower DRO and status buttons; fonts at 85 %, short tab
+  names, F4 shows the essential tool columns, F6 the file list above the editor.
   An old `portrait` value reads as side.
 - **landscape**: a fixed 1024 x 768 px window like the MASSO G3, also in the top left
   corner.
@@ -112,10 +200,26 @@ The window cannot be resized; the sizes are constants at the top of `cnc_control
 
 Both keep the MASSO arrangement: status buttons and DRO at the top, the toolpath
 view left, the G code (or jog panel) with its buttons right.
+**A and B axis:** F2 and F3 also show a 4th and 5th axis (A and B, degrees) like the
+MASSO: readouts with ZERO above feed and tool, rows in the MACHINE box and A-/A+,
+B-/B+ jog buttons (steps and jog feed in degrees). They drive the revolute joints
+`a-axis` and `b-axis` of the 5-axis model (`optimill_f20_5axis_cpl.sc`); a model without
+them is a 3-axis machine: A and B are dimmed and A/B words in a program are an error.
+Their limits come from the joints (A ±120°, B endless). HOME turns A and B to 0;
+Go to Work Origin leaves them. G54 has A and B too (`g54_a_deg`, `g54_b_deg`).
+`nc_programms\5axis_drill_6_holes.nc` drills the 6 inclined holes of the 5-axis
+work piece with T95 (3+2: A-50, B in 60° steps); it sets its own G54 with G10 L2 P1.
+`nc_programms\5axis_wave_groove.nc` is simultaneous 5-axis: T40 (Ø4 ball end mill)
+engraves a wavy groove into the R8 fillet on the flange's outer top edge, with a 15°
+lead angle, so X, Y, Z, A and B move in every block. The control has no tool centre
+point control: `cad\nc_generators\wave_groove_5axis.py` computes the machine
+positions from the model's kinematics (G54 = the A/B pivot, A right-handed about +Y,
+B about the part axis) and checks the depth error between blocks; run it again after
+changing the groove or the model (it writes into `app_virtual_cnc\nc_programms\`).
 Axis Zero: the X/Y/Z ZERO buttons beside the DRO make the current position the work zero
 (G54); clicking a DRO value sets the work position to a typed value. The DRO shows work
 coordinates, the MACHINE box machine coordinates; programs and MDI run in work
-coordinates. The offset is saved in `[work_offset]` of `cnc_settings.ini`.
+coordinates. The offset is saved in `[work_offset]` of the machine's settings file.
 Keys: F1-F6, Ctrl+S Cycle Start (Save while typing in the editor), Esc Feedhold,
 Ctrl+R Rewind, Ctrl+M MDI.
 
@@ -134,19 +238,21 @@ Z −280..0, Z0 at the top). Programs run in work coordinates (G54, set with the
 buttons or the probing cycles); the default work zero is the top centre of the work
 piece (100 × 90 × 80 mm) with T120, machine X239.2 Y101.062 Z−230.216.
 
-**Machine model:** `[machine] model` in `cnc_settings.ini` names the SolidCraft
-design in the app folder: `optimill_f20_cpl.sc` (Optimill BF20). The small test
+**Machine model:** `[machine] model` in the settings file names the SolidCraft
+design in the work folder: `optimill_f20_cpl.sc` (Optimill BF20, 3 axis) or
+`optimill_f20_5axis_cpl.sc` (with the A/B trunnion table, 5 axis). The small test
 machine `machine_cad\cnc_cpl\cnc_cpl.sc` (X 0..100, Y 0..80, Z −100..0, G54
 X48 Y24.877 Z−36) can be used by copying it with its linked part files into the app
 folder. The GUI reads the travel from the slider limits of the `x-axis`, `y-axis`
 and `z-axis` joints when it connects (Setup page, "Travel"). While the machine is
-idle the GUI reads the joints back five times a second, so the DRO follows axes you
-drag with the mouse in SolidCraft. Restart the GUI after changing the model; close
-SolidCraft first if it already has the other design open.
+idle or in Feedhold the GUI reads the joints back five times a second, so the DRO
+follows axes you drag with the mouse in SolidCraft. After a drag in Feedhold, Cycle
+Start first returns to where the program stopped (rapid, Z up first, as Home).
+Restart the GUI after changing the model by hand.
 
-`cnc_settings.ini` holds the G00 rapid feed (5000 mm/min), the G01 default
+Each settings file holds the G00 rapid feed (5000 mm/min), the G01 default
 feed used until a program sets F (250 mm/min), the home position (machine
-X, Y and Z in mm; default 0, 0, 0), the screen orientation and the G54 work offset.
+X, Y and Z in mm; default 0, 0, 0), the G54 work offset and the model.
 It is read when the GUI starts.
 
 **Tool change:** tools are bodies named `T<number>` in the model (now `T120`,
@@ -155,7 +261,7 @@ from `nc_tools\`), each fixed rigidly to the spindle. `T60 M6` first rapids Z up
 the home Z (the tool change height), then shows `T60` and hides every other tool;
 `T0 M6` empties the spindle. A T number that has no body in the model stops the
 program before it starts. There is no tool length compensation yet: Z is the
-spindle position, so a shorter tool's tip is higher. `tool_change.nc` is a test
+spindle position, so a shorter tool's tip is higher. `3axis_tool_change.nc` is a test
 program (square with T120, circle with T60, back to T120).
 
 **New tool in CAD:** on F4, a tool that has a file in `nc_tools\` but no body yet
@@ -188,7 +294,7 @@ probe signal.
   At the end of the run the status line and the probing dialog show what was probed
   (work coordinates): the top, and for touches from both sides of X or Y the centre
   (also in machine coordinates) and the width; G54 is not changed (there are no
-  variables or G10). `probe_test.nc` probes the top and left edge, `probing_center.nc`
+  variables). `3axis_probe_test.nc` probes the top and left edge, `3axis_probing_center.nc`
   the top and the X and Y centre of the 100 × 90 × 80 mm work piece.
 - With T99 in the spindle, any other move that touches the work piece stops the program
   as a collision.

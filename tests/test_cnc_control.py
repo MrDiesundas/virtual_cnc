@@ -8,10 +8,12 @@ from pathlib import Path
 from unittest import mock
 
 from virtual_cnc.cnc_control import (
+    CncControlApp,
     candidate_ports,
     find_running_solidcraft,
     find_tools,
     HolderGeometry,
+    find_slider_index,
     home_moves,
     list_nc_programs,
     probe_summary,
@@ -23,6 +25,7 @@ from virtual_cnc.cnc_control import (
     run_start_script,
 )
 from virtual_cnc.joint_control import PORT_RANGE
+from virtual_cnc.nc_interpreter import Move
 
 
 class FakeSolidCraft:
@@ -149,9 +152,20 @@ class AxisPositionsTests(unittest.TestCase):
             {"name": "z-axis", "values": [{"value": -250.5}]},
         ]}
         index = {"X": 0, "Y": 0, "Z": 0}
-        self.assertEqual(read_axis_positions(inspection, index), (214.2, 96.0617, -250.5))
-        inspection["joints"].pop()
+        self.assertEqual(read_axis_positions(inspection, index), (214.2, 96.0617, -250.5, 0.0, 0.0))
+        inspection["joints"].append({"name": "a-axis", "values": [{"value": -50.0}]})
+        inspection["joints"].append({"name": "b-axis", "values": [{"value": 120.0}]})
+        self.assertEqual(read_axis_positions(inspection, dict(index, A=0, B=0)),
+                         (214.2, 96.0617, -250.5, -50.0, 120.0))
+        inspection["joints"] = inspection["joints"][:3]
         self.assertIsNone(read_axis_positions(inspection, index))
+
+    def test_revolute_angle_index(self) -> None:
+        inspection = {"joints": [{"name": "a-axis", "type": "revolute", "values": [
+            {"name": "angle", "unit": "deg", "value": 0.0, "limits": [-120.0, 120.0]}]}]}
+        self.assertEqual(find_slider_index(inspection, "a-axis", rotary=True), 0)
+        with self.assertRaises(RuntimeError):
+            find_slider_index(inspection, "a-axis")
 
 
 class ListProgramsTests(unittest.TestCase):
@@ -235,6 +249,14 @@ class HomeMovesTests(unittest.TestCase):
         moves = home_moves((10, -5, 40), (0, 0, 20), 5000)
         self.assertEqual([m.end for m in moves], [(0, 0, 40), (0, 0, 20)])
 
+    def test_rotary_axes_turn_at_the_top(self) -> None:
+        moves = home_moves((10, -5, 0, -50, 120), (0, 0, 50, 0, 0), 5000)
+        self.assertEqual([m.end for m in moves],
+                         [(10, -5, 50, -50, 120), (10, -5, 50, 0, 0), (0, 0, 50, 0, 0)])
+        # A home without A/B keeps them
+        self.assertEqual([m.end for m in home_moves((10, -5, 0, -50, 0), (0, 0, 50), 5000)],
+                         [(10, -5, 50, -50, 0), (0, 0, 50, -50, 0)])
+
     def test_already_home_or_one_step(self) -> None:
         self.assertEqual(home_moves((0, 0, 50), (0, 0, 50), 5000), [])
         self.assertEqual(len(home_moves((3, 3, 50), (0, 0, 50), 5000)), 1)
@@ -253,3 +275,125 @@ class FindToolsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class ToolpathViewTests(unittest.TestCase):
+    def test_tiny_canvas_draws_without_endless_redraw(self) -> None:
+        # A canvas not laid out yet (hidden page, withdrawn window) is 1 px wide: the
+        # view must still fit the tool in, not redraw itself for ever.
+        import tkinter as tk
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("no display")
+        root.withdraw()
+        try:
+            view = object.__new__(CncControlApp)
+            view.view = tk.Canvas(root)
+            view.preview_steps = [Move(1, (0, 0, 0, 0, 0), (300, 0, 0, 0, 0), 300, False)]
+            view.trail = []
+            view.tool_data = {}
+            view.current_tool = 0
+            view.running = False
+            view._work = lambda position=None: (-50.0, 5.0, 0.0, 0.0, 0.0)  # wide, flat view
+            view._work_limits = lambda: ((-350, 130), (-75, 100), (-280, 0))
+            view._draw_view()
+            self.assertGreater(view.transform[0], 0)
+            x, y = view._to_canvas(-50.0, 5.0)
+            self.assertTrue(0 <= x <= view.transform[3] and 0 <= y <= view.transform[4])
+        finally:
+            root.destroy()
+
+class FileListTests(unittest.TestCase):
+    def test_f6_reads_the_program_folder_again(self) -> None:
+        import tkinter as tk
+        from virtual_cnc import cnc_control
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("no display")
+        root.withdraw()
+        folder = Path(tempfile.mkdtemp())
+        (folder / "a.nc").write_text("G0 X0", encoding="utf-8")
+        (folder / "b.nc").write_text("G0 X0", encoding="utf-8")
+        try:
+            with mock.patch.object(cnc_control, "PROGRAMS_DIR", folder):
+                app = object.__new__(CncControlApp)
+                app.file_list = tk.Listbox(root)
+                app.pages = {"F6": tk.Frame(root)}
+                app.tab_buttons = {}
+                app._refresh_file_list()
+                self.assertEqual(app.file_list.get(0, tk.END), ("a.nc", "b.nc"))
+                app.file_list.selection_set(1)  # b.nc
+                # changed in Explorer while another page was shown
+                (folder / "a.nc").unlink()
+                (folder / "0_new.nc").write_text("G0 X0", encoding="utf-8")
+                (folder / "sub").mkdir()
+                (folder / "sub" / "c.nc").write_text("G0 X0", encoding="utf-8")
+                app.show_page("F6")
+                self.assertEqual(app.file_list.get(0, tk.END), ("0_new.nc", "b.nc", "sub/c.nc"))
+                self.assertEqual(app.file_list.curselection(), (1,))  # still b.nc
+        finally:
+            root.destroy()
+
+class FeedholdReturnTests(unittest.TestCase):
+    def make(self, dragged):
+        import threading as th
+        from types import SimpleNamespace
+        app = object.__new__(CncControlApp)
+        app.position = (100.0, 50.0, -120.0, -50.0, 0.0)
+        app.settings = SimpleNamespace(rapid_feed=5000)
+        app.stop_event = th.Event()
+        app._ui = lambda *args, **kwargs: None
+        app.status = SimpleNamespace(set=lambda text: None)
+        app._show_position = lambda position: None
+        app._model_position_now = lambda: dragged
+        app.moves = []
+
+        def execute(move, offset):
+            app.moves.append(move)
+            app.position = move.end
+
+        app._execute_move = execute
+        return app
+
+    def test_not_moved_goes_straight_on(self) -> None:
+        app = self.make((100.0, 50.0, -120.0, -50.0, 0.0))
+        app._return_to_hold_position((100.0, 50.0, -120.0, -50.0, 0.0))
+        self.assertEqual(app.moves, [])
+
+    def test_dragged_down_comes_back_z_last(self) -> None:
+        # dragged 25 mm down and 10 mm right in CAD: X/Y back at the low Z would
+        # cross the part, so Z goes up first (as Home), then X/Y
+        app = self.make((110.0, 50.0, -145.0, -50.0, 0.0))
+        held = (100.0, 50.0, -120.0, -50.0, 0.0)
+        app._return_to_hold_position(held)
+        self.assertEqual([m.end for m in app.moves],
+                         [(110.0, 50.0, -120.0, -50.0, 0.0), held])
+        self.assertTrue(all(m.rapid for m in app.moves))
+        self.assertEqual(app.position, held)
+
+    def test_dragged_up_comes_back_z_down_last(self) -> None:
+        app = self.make((90.0, 60.0, -100.0, -40.0, 10.0))
+        held = (100.0, 50.0, -120.0, -50.0, 0.0)
+        app._return_to_hold_position(held)
+        self.assertEqual([m.end for m in app.moves],
+                         [(90.0, 60.0, -100.0, -50.0, 0.0), (100.0, 50.0, -100.0, -50.0, 0.0), held])
+
+class RestartCommandTests(unittest.TestCase):
+    def test_release_exe_gets_its_own_temporary_folder(self) -> None:
+        import sys
+        from virtual_cnc.cnc_control import restart_command
+        with mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(sys, "executable", r"C:\cnc\CNC_Control.exe"), \
+                mock.patch.object(sys, "argv", [r"C:\cnc\CNC_Control.exe", "--data", "x"]):
+            command, env = restart_command()
+        self.assertEqual(command, [r"C:\cnc\CNC_Control.exe", "--data", "x"])
+        self.assertEqual(env["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+
+    def test_python_start(self) -> None:
+        import sys
+        from virtual_cnc.cnc_control import restart_command
+        with mock.patch.object(sys, "argv", ["x"]):
+            command, env = restart_command()
+        self.assertEqual(command[1:], ["-m", "virtual_cnc"])
+        self.assertNotIn("PYINSTALLER_RESET_ENVIRONMENT", env)

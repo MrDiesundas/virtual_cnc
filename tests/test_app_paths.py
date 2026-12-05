@@ -32,7 +32,13 @@ class DataDirTests(unittest.TestCase):
         self.assertEqual(app_paths.data_dir(Path(tempfile.mkdtemp())).name != "app_virtual_cnc", True)
 
     def test_real_layout(self) -> None:
-        self.assertTrue((app_paths.DATA_DIR / "cnc_settings.ini").is_file())
+        # development: dev_install\ is the "unzipped release", app_virtual_cnc\ its defaults
+        self.assertEqual(app_paths.HOME_DIR.name, "dev_install")
+        self.assertTrue((app_paths.DEV_SOURCE_DIR / "start_solidcraft.bat").is_file())
+        self.assertEqual(app_paths.DEFAULTS_DIR, app_paths.HOME_DIR / "defaults")
+        # the work folder is fixed: %USERPROFILE%\VirtualCNC_dev for Python starts
+        self.assertEqual(app_paths.DATA_DIR, app_paths.user_profile() / "VirtualCNC_dev")
+        self.assertEqual(app_paths.APP_CONFIG, app_paths.DATA_DIR / "cnc_control.ini")
         self.assertEqual(app_paths.PROGRAMS_DIR.name, "nc_programms")
         self.assertEqual(app_paths.TOOLS_DIR.name, "nc_tools")
 

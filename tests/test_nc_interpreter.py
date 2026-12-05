@@ -10,6 +10,7 @@ from virtual_cnc.nc_interpreter import (
     ModalState,
     NcError,
     Probe,
+    SetWorkOffset,
     ToolChange,
     compile_program,
     parse_block,
@@ -270,3 +271,113 @@ class ProbeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+ROTARY_LIMITS = LIMITS + ((-120.0, 120.0), (-math.inf, math.inf))
+START5 = (0.0, 0.0, 0.0, 0.0, 0.0)
+
+
+class RotaryAxesTests(unittest.TestCase):
+    def compile(self, text, **kw):
+        return compile_program(text.splitlines(), kw.pop("start", START5),
+                               kw.pop("limits", ROTARY_LIMITS), **kw)
+
+    def test_rotary_only_rapid_runs_in_degrees(self) -> None:
+        (move,) = self.compile("G0 A-50 B300")
+        self.assertEqual(move.end, (0, 0, 0, -50, 300))
+        self.assertAlmostEqual(move.length, math.hypot(50, 300))
+        self.assertEqual(move.feed, RAPID_FEED_MM_PER_MIN)
+
+    def test_combined_move_feed_along_xyz(self) -> None:
+        (move,) = self.compile("G1 X30 Y40 A10 F600")
+        self.assertAlmostEqual(move.length, 50.0)
+        self.assertEqual(move.at(0.5), (15, 20, 0, 5, 0))
+
+    def test_rotary_words_are_degrees_also_in_inch(self) -> None:
+        (move,) = self.compile("G20 G0 X1 B90")
+        self.assertAlmostEqual(move.end[0], 25.4)
+        self.assertEqual(move.end[4], 90)
+
+    def test_a_limit_and_missing_axes(self) -> None:
+        with self.assertRaisesRegex(NcError, "A-130.000 deg is outside"):
+            self.compile("G0 A-130")
+        with self.assertRaisesRegex(NcError, "axis B is not available"):
+            self.compile("G0 B10", limits=ROTARY_LIMITS[:4] + (None,))
+        with self.assertRaisesRegex(NcError, "axis A is not available"):
+            self.compile("G0 A10", start=(0.0, 0.0, 0.0), limits=LIMITS)
+        with self.assertRaisesRegex(NcError, "axis C is not available"):
+            self.compile("G0 C10")
+
+    def test_no_rotary_in_arcs_or_probes(self) -> None:
+        with self.assertRaisesRegex(NcError, "arcs cannot move"):
+            self.compile("G2 X10 I5 A10 F100")
+        with self.assertRaisesRegex(NcError, "cannot move the rotary"):
+            self.compile("G38.2 Z-10 A5 F100")
+
+    def test_arcs_keep_the_rotary_position(self) -> None:
+        steps = self.compile("G0 A-50\nG2 X10 I5 F100")
+        self.assertEqual(steps[1].at(0.5)[3:], (-50, 0))
+
+
+class WorkOffsetTests(unittest.TestCase):
+    def test_g10_shifts_the_following_blocks(self) -> None:
+        # Machine at X100 Y50 Z-20 with G54 X100 Y50 Z0: work X0 Y0 Z-20.
+        steps = compile_program(
+            ["G10 L2 P1 X150 Z-100", "G0 X0 Z10"], START5[:0] + (0.0, 0.0, -20.0, 0.0, 0.0),
+            ((-100, 380), (-50, 125), (-280, 0), (-120, 120), (-math.inf, math.inf)),
+            work_offset=(100.0, 50.0, 0.0, 0.0, 0.0))
+        self.assertEqual(steps[0], SetWorkOffset(1, (150.0, 50.0, -100.0, 0.0, 0.0)))
+        # Same machine position in the new zero: X-50 Z80; then to work X0 Z10.
+        self.assertEqual((steps[1].start, steps[1].end),
+                         ((-50.0, 0.0, 80.0, 0.0, 0.0), (0.0, 0.0, 10.0, 0.0, 0.0)))
+
+    def test_g10_travel_follows_the_new_zero(self) -> None:
+        with self.assertRaisesRegex(NcError, "outside the travel"):
+            compile_program(["G10 L2 P1 Z-270", "G0 Z-20"], (0.0, 0.0, 0.0), ((0, 10), (0, 10), (-280, 0)),
+                            work_offset=(0.0, 0.0, 0.0))
+
+    def test_g10_errors(self) -> None:
+        with self.assertRaisesRegex(NcError, "only G10 L2 P1"):
+            compile_program(["G10 L20 P1 X0"], (0.0, 0.0, 0.0), LIMITS, work_offset=(0.0, 0.0, 0.0))
+        with self.assertRaisesRegex(NcError, "not available here"):
+            compile_program(["G10 L2 P1 X0"], (0.0, 0.0, 0.0), LIMITS)
+        with self.assertRaisesRegex(NcError, "L is only used"):
+            compile_program(["G0 X1 L2"], (0.0, 0.0, 0.0), LIMITS)
+
+
+class FiveAxisExampleTests(unittest.TestCase):
+    def test_drill_6_holes_compiles(self) -> None:
+        path = Path(__file__).resolve().parents[1] / "app_virtual_cnc" / "nc_programms" / "5axis_drill_6_holes.nc"
+        if not path.is_file():
+            self.skipTest("example program not found")
+        machine = ((0, 480), (0, 175), (-280, 0), (-120, 120), (-math.inf, math.inf))
+        offset = (239.2, 101.06, -230.2, 0.0, 0.0)  # any old G54: the program sets its own
+        position = (0.0, 0.0, 0.0, 0.0, 0.0)  # machine home
+        work = tuple(p - o for p, o in zip(position, offset))
+        limits = tuple((lo - o, hi - o) for (lo, hi), o in zip(machine, offset))
+        steps = compile_program(path.read_text().splitlines(), work, limits, tool_change_z=0 - offset[2],
+                                available_tools={95}, work_offset=offset)
+        g10 = [s for s in steps if isinstance(s, SetWorkOffset)]
+        self.assertEqual(g10[0].offset, (351.696, 74.068, -195.216, 0.0, 0.0))
+        b_values = sorted({s.end[4] for s in steps if isinstance(s, Move)})
+        self.assertEqual(b_values, [0, 60, 120, 180, 240, 300])
+        lowest = min(s.end[2] for s in steps if isinstance(s, Move))
+        self.assertAlmostEqual(lowest + g10[0].offset[2], -147.416)
+
+    def test_wave_groove_moves_all_five_axes(self) -> None:
+        path = Path(__file__).resolve().parents[1] / "app_virtual_cnc" / "nc_programms" / "5axis_wave_groove.nc"
+        if not path.is_file():
+            self.skipTest("example program not found")
+        machine = ((0, 480), (0, 175), (-280, 0), (-120, 120), (-math.inf, math.inf))
+        offset = (239.2, 101.06, -230.2, 0.0, 0.0)  # any old G54: the program sets its own
+        work = tuple(0.0 - o for o in offset)  # from machine home
+        limits = tuple((lo - o, hi - o) for (lo, hi), o in zip(machine, offset))
+        steps = compile_program(path.read_text().splitlines(), work, limits, tool_change_z=0 - offset[2],
+                                available_tools={40}, work_offset=offset)
+        g10 = [s for s in steps if isinstance(s, SetWorkOffset)]
+        self.assertEqual(g10[0].offset, (351.696, 74.068, -215.216, 0.0, 0.0))
+        cutting = [s for s in steps if isinstance(s, Move) and not s.rapid and len(set(
+            axis for axis in range(5) if abs(s.end[axis] - s.start[axis]) > 1e-6)) == 5]
+        self.assertGreaterEqual(len(cutting), 350)  # nearly every block moves X, Y, Z, A and B
+        b_values = [s.end[4] for s in cutting]
+        self.assertGreater(max(b_values) - min(b_values), 355)  # once round the part

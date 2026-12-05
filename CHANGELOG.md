@@ -4,6 +4,85 @@ Virtual CNC Control: a MASSO G3 style control screen that drives the Optimill BF
 model in SolidCraft. The version and release date are shown in the window title and
 on the F1 SETUP page.
 
+## 1.6.0 (2026-12-05)
+
+### Your files in a fixed work folder, safe from upgrades
+- Your files live in **`%USERPROFILE%\VirtualCNC`** (`C:\Users\<name>\VirtualCNC`):
+  both settings files, the models, `start_solidcraft.bat`, NC programs, tool files,
+  the log and `cnc_control.ini` (the machine and screen layout chosen on F1). Every
+  version uses this folder; it is visible in Explorer, needs no admin rights and is
+  not synced by OneDrive.
+- At the first start the folder is created. The files 1.5.0 kept next to the exe
+  (in the new release's folder, if unzipped over 1.5.0, or in a `CNC_Control_1.5.0`
+  folder beside it) (`cnc_settings.ini` with your G54, the model, `start_solidcraft.bat`, NC programs,
+  tool files) are copied into it, never moved; `cnc_settings.ini` becomes
+  `cnc_settings_3axis.ini`. Then the defaults fill in what is missing.
+- A release brings its files in a `defaults\` folder next to the exe. At every start
+  new defaults are copied into the work folder, files you did not change follow newer
+  defaults, and files you changed or deleted are left alone. The status line says
+  when a newer default exists for a file you changed.
+- To upgrade, unzip a new release anywhere (beside or over the old one): it brings
+  only the program, the changelog and `defaults\`; your work folder is not touched.
+- F1 SETUP shows the work folder with three buttons:
+  - **Open** shows it in Windows Explorer.
+  - **Restore defaults...** lists the files that differ from the defaults or are
+    missing; tick the ones to restore and confirm the warning.
+  - **Reset all to defaults...** puts every changed or missing default file back,
+    after a warning (default answer No).
+  Your versions are moved to `backup\<date_time>\` in the work folder first, your own
+  extra files (e.g. your NC programs) stay, and the control restarts. Models open in
+  SolidCraft are not restored (close them there first).
+- `--data <folder>` starts the app with another app folder and `<folder>\user` as
+  work folder (for tests).
+- Settings files saved with a byte order mark (Notepad, PowerShell) are read.
+
+### 3 axis / 5 axis
+- F1 SETUP has a Machine toggle: **3 axis (X Y Z)** or **5 axis (X Y Z A B)**. Each
+  has its own settings file, `cnc_settings_3axis.ini` and `cnc_settings_5axis.ini`,
+  with its own G54, home and model (`optimill_f20_cpl.sc` /
+  `optimill_f20_5axis_cpl.sc`). Switching restarts the control.
+- The control works with the machine's model: in a running SolidCraft it shows the
+  model's tab, or opens the model in a new tab; a SolidCraft it starts opens it.
+
+### A and B axis (4th and 5th axis)
+- F2 PROGRAM and F3 JOG show A and B like the MASSO: readouts in degrees with ZERO
+  above feed and tool, A and B rows in the MACHINE box, and A-/A+ and B-/B+ jog
+  buttons on F3.
+- They drive the trunnion table of the new 5-axis model `optimill_f20_5axis_cpl.sc`
+  (joints `a-axis`, A ±120°, and `b-axis`, B endless). With the 3-axis model they
+  stay dimmed.
+- NC programs and MDI take A and B words in degrees (G0 / G1). A move of A/B alone
+  runs at F degrees per minute (G0: the rapid feed). Not in arcs or probe moves.
+- HOME turns A and B to 0 at the top, Go to Work Origin leaves them. A and B have a
+  work zero too (ZERO, or click the readout).
+- New G10 L2 P1 X.. Y.. Z.. A.. B..: a program sets the G54 work zero itself; it is
+  saved like Axis Zero.
+- New example `5axis_drill_6_holes.nc`: the 6 inclined holes of the 5-axis work
+  piece, drilled with the new tool T95 (9.5 mm drill) at A-50 and B 0..300.
+- New example `5axis_wave_groove.nc`, simultaneous 5-axis: the work piece's flange
+  has an R8 fillet on its outer top edge now, and the new tool T40 (4 mm ball end
+  mill, 40 mm stick-out) engraves a groove 0.5 mm deep into it, once round the part
+  and 4 times up and down the fillet. The tool stands on the surface tilted 15°
+  forward (lead angle), so X, Y, Z, A and B move together in every block (about
+  100 s). The control has no tool centre point control (RTCP): the program holds
+  machine positions, written by `cad\nc_generators\wave_groove_5axis.py`.
+- To make room: the note line is two lines high and the jog buttons are a little
+  flatter in landscape too.
+
+### Screen
+- In Feedhold the DRO follows the machine dragged with the mouse in CAD (it did only
+  when no program was running). Cycle Start then first goes back to where Feedhold
+  stopped, at rapid: Z up first, A/B, X/Y, then Z down (as Home), and the program
+  goes on from there.
+- F6 FILES reads `nc_programms\` again every time it is shown, so programs added,
+  renamed or deleted in Explorer appear at once; the selected file stays selected.
+- Fixed: loading a program while the toolpath view was not laid out yet (another
+  page shown, or the window hidden) could freeze the control (the view redrew itself
+  endlessly).
+- The side panel has the landscape arrangement too: status buttons and X/Y/Z left,
+  A/B with feed and tool right, then the 2D view left and the rest right. The X/Y/Z
+  readouts and status buttons are narrower there.
+
 ## 1.5.0 (2026-12-05)
 
 ### Connection to SolidCraft

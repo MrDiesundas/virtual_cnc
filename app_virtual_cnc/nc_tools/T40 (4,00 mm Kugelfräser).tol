@@ -1,0 +1,27 @@
+[Tool]
+Type=0
+Name=4,00 mm Kugelfräser VHM
+ExecM=
+Comment=Kugelfraeser 2 Schneiden, 40 mm Ausspannlaenge (Halter frei ueber work_piece_2), fuer wave_groove_5axis.nc
+Number=40
+Place=0
+LifeTime=0
+CuttingSpeed=38
+CuttingFeed=0.05
+CorrX=0
+FreeLength=40
+FluteDiameter=4
+Angle=0
+CuttingLength=8
+TotalLength=75
+SpindleSpeed=3000
+MaxSpindleSpeed=3000
+FeedRate=300
+Teeth=2
+FeedRateZ=100
+Free=0
+ShankDiameter=4
+TipDiameter=4
+InnerDiameter=0
+FluteLength=8
+BevelLength=0

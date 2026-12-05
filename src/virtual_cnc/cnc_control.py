@@ -17,6 +17,7 @@ import platform
 import queue
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -33,28 +34,59 @@ from .joint_control import (
     find_available_port,
     read_control_token,
 )
-from .app_paths import DATA_DIR, PROGRAMS_DIR
+from .app_paths import (
+    APP_CONFIG,
+    DATA_DIR,
+    DEFAULTS_DIR,
+    HOME_DIR,
+    MACHINE,
+    MACHINES,
+    PROGRAMS_DIR,
+    SCREEN_ORIENTATION,
+    DEV_SOURCE_DIR,
+    settings_file_name,
+)
 from .cnc_settings import (
     MACHINE_LIMITS,
+    MACHINE_MODELS,
+    MACHINE_NAMES,
+    ORIENTATIONS,
     SETTINGS_FILE,
     CncSettings,
     load_settings,
+    save_machine,
     save_orientation,
     save_work_offset,
 )
 from .nc_interpreter import (
+    ALL_AXES,
     AXES,
+    ROTARY_AXES,
     Arc,
     Dwell,
     ModalState,
     Move,
     NcError,
     Probe,
+    SetWorkOffset,
     Step,
     ToolChange,
     compile_program,
+    is_rotary_only,
 )
 from .tool_table import TOOLS_DIR, ToolData, load_tool_files
+from .user_files import (
+    SyncReport,
+    default_sources,
+    differing_defaults,
+    copy_earlier_files,
+    earlier_app_dir,
+    earlier_files,
+    lock_file,
+    refresh_defaults,
+    restore_defaults,
+    sync_defaults,
+)
 
 from . import RELEASE_DATE, __version__
 
@@ -81,8 +113,16 @@ UI_POLL_MS = 20
 # DRO follows axes dragged with the mouse in the CAD window.
 MODEL_POLL_MS = 200
 EDITOR_FONT = ("Consolas", 10)
-# SolidCraft slider joint driving each NC axis, in the order of nc_interpreter.AXES.
-AXIS_JOINTS = {"X": "x-axis", "Y": "y-axis", "Z": "z-axis"}
+# SolidCraft joint driving each NC axis, in the order of nc_interpreter.ALL_AXES:
+# slider joints for X, Y, Z (mm), revolute joints for the 4th and 5th axis A, B
+# (degrees). A model without a-axis / b-axis joints is a 3-axis machine: A and B
+# are then dimmed and A/B words in a program are an error.
+AXIS_JOINTS = {"X": "x-axis", "Y": "y-axis", "Z": "z-axis", "A": "a-axis", "B": "b-axis"}
+NO_LIMITS = (-math.inf, math.inf)  # a rotary joint without limits turns endlessly
+
+
+def axis_unit(axis: int) -> str:
+    return "mm" if axis < len(AXES) else "deg"
 # Tools are bodies named T<number> in the assembly (T120 = tool 120), all fixed to
 # the spindle; a tool change shows the new tool's body and hides the others.
 TOOL_BODY_RE = re.compile(r"^T(\d+)$")
@@ -100,7 +140,9 @@ PROBE_CLEARANCE_MM = 5.0  # above the top surface while moving around a boss
 
 
 def format_position(position: tuple[float, ...]) -> str:
-    return "  ".join(f"{axis}{value:+.3f}" for axis, value in zip(AXES, position))
+    """X, Y, Z, and A / B when they are not 0 (degrees)."""
+    return "  ".join(f"{axis}{value:+.3f}" for index, (axis, value) in enumerate(zip(ALL_AXES, position))
+                     if index < len(AXES) or abs(value) > 1e-9)
 
 
 # A G38 touch of a program run: (axis index, direction +1/-1, work position at the touch).
@@ -185,6 +227,37 @@ def find_running_solidcraft(timeout: float = 1.0) -> ControlClient | None:
         except (OSError, RuntimeError, json.JSONDecodeError):
             continue  # no token file, nothing listening, or a stale/wrong token
     return None
+
+
+SOLIDCRAFT_PROCESS = "solidcraft.exe"
+RUNNING_SOLIDCRAFT_WAIT_S = 15.0
+
+
+def solidcraft_running() -> bool:
+    """Whether a SolidCraft process runs for this user (even if it does not answer)."""
+    try:
+        result = subprocess.run(
+            ["tasklist", "/FI", f"IMAGENAME eq {SOLIDCRAFT_PROCESS}", "/FO", "CSV", "/NH"],
+            capture_output=True, text=True, timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return SOLIDCRAFT_PROCESS.lower() in result.stdout.lower()
+
+
+def restart_command() -> tuple[list[str], dict[str, str]]:
+    """Command line and environment that start this control again (F1 Machine, Restore).
+
+    The release exe is a PyInstaller onefile: it unpacks itself into a temporary
+    _MEI folder. A copy started with the inherited environment would take the running
+    one's folder, which is deleted when this one closes ("Failed to remove temporary
+    directory", and the new one, missing files, did not find SolidCraft).
+    PYINSTALLER_RESET_ENVIRONMENT makes the new one unpack its own (PyInstaller 6.9+)."""
+    env = dict(os.environ)
+    if getattr(sys, "frozen", False):
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        return [sys.executable] + sys.argv[1:], env
+    return [sys.executable, "-m", "virtual_cnc"] + sys.argv[1:], env
 
 
 def run_start_script(port: int, script: Path | None = None, model: Path | None = None) -> None:
@@ -288,14 +361,19 @@ def home_moves(
     position: tuple[float, ...], home: tuple[float, ...], rapid_feed: float
 ) -> list[Move]:
     """Rapid moves to home: Z up before X/Y, or X/Y before Z down, so the tool
-    never travels across the table low. Line 0 marks moves outside the program."""
-    x, y, z = position
-    hx, hy, hz = home
+    never travels across the table low. Rotary axes (values after X, Y, Z) turn
+    to home's values while Z is at its highest; a home without them keeps them.
+    Line 0 marks moves outside the program."""
+    x, y, z = position[:3]
+    rotary = tuple(position[3:])
+    hx, hy, hz = home[:3]
+    home_rotary = tuple(home[3:]) if len(home) > 3 else rotary
     if hz >= z:
-        waypoints = [(x, y, hz), (hx, hy, hz)]
+        waypoints = [(x, y, hz) + rotary, (x, y, hz) + home_rotary, (hx, hy, hz) + home_rotary]
     else:
-        waypoints = [(hx, hy, z), (hx, hy, hz)]
+        waypoints = [(x, y, z) + home_rotary, (hx, hy, z) + home_rotary, (hx, hy, hz) + home_rotary]
     moves = []
+    position = tuple(position)
     for target in waypoints:
         if target != position:
             moves.append(Move(0, position, target, rapid_feed, True))
@@ -326,23 +404,25 @@ def tool_label(tool: int | None) -> str:
     return "Tool: none" if tool == 0 else f"Tool: T{tool}"
 
 
-def find_slider_index(joint_inspection: Any, joint_name: str) -> int:
-    """Index of the slider joint's distance coordinate (mm) in a joint.inspect result."""
+def find_slider_index(joint_inspection: Any, joint_name: str, rotary: bool = False) -> int:
+    """Index of the slider joint's distance coordinate (mm) in a joint.inspect result;
+    with rotary, of the revolute joint's angle coordinate (degrees)."""
+    kind, name, unit = ("revolute", "angle", "deg") if rotary else ("slider", "distance", "mm")
     joints = joint_inspection.get("joints") if isinstance(joint_inspection, dict) else None
     for joint in joints if isinstance(joints, list) else []:
         if not isinstance(joint, dict) or joint.get("name") != joint_name:
             continue
-        if joint.get("type") != "slider":
+        if joint.get("type") != kind:
             continue
         for index, coordinate in enumerate(joint.get("values") or []):
             if (
                 isinstance(coordinate, dict)
-                and coordinate.get("name") == "distance"
-                and coordinate.get("unit") == "mm"
+                and coordinate.get("name") == name
+                and coordinate.get("unit") == unit
             ):
                 return index
     raise RuntimeError(
-        f'The "{joint_name}" slider joint was not found or has no distance coordinate in mm.'
+        f'The "{joint_name}" {kind} joint was not found or has no {name} coordinate in {unit}.'
     )
 
 
@@ -363,9 +443,11 @@ def read_joint_position(
 def read_axis_positions(
     joint_inspection: Any, coordinate_index: dict[str, int]
 ) -> tuple[float, ...] | None:
-    """The X, Y, Z joint values from a joint.inspect result of all joints, if all are there."""
+    """The X, Y, Z, A, B joint values from a joint.inspect result of all joints, if all
+    are there. A and B are 0 when coordinate_index does not have them (3-axis model)."""
     values = [read_joint_position(joint_inspection, AXIS_JOINTS[axis], coordinate_index.get(axis, 0))
-              for axis in AXES]
+              if axis in AXES or axis in coordinate_index else 0.0
+              for axis in ALL_AXES]
     if any(value is None for value in values):
         return None
     return tuple(values)  # type: ignore[arg-type]
@@ -523,22 +605,25 @@ class ProbeContact(RuntimeError):
 
 
 class CncControlApp:
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(self, root: tk.Tk, defaults_report: SyncReport | None = None) -> None:
         self.root = root
+        self.defaults_report = defaults_report or SyncReport()
         self.root.title(f"{APP_TITLE} ({RELEASE_DATE})")
         self.root.configure(bg=BG)
         self.root.resizable(False, False)  # fixed size, see apply_orientation
 
         settings_error: str | None = None
         try:
-            self.settings = load_settings(SETTINGS_FILE, limits=None)
+            self.settings = load_settings(SETTINGS_FILE, limits=None,
+                                          default_model=MACHINE_MODELS[MACHINE])
         except ValueError as exc:
-            self.settings = CncSettings()
+            self.settings = CncSettings(model=MACHINE_MODELS[MACHINE])
             settings_error = f"Settings not loaded ({exc}); using defaults."
 
         self.design_file = DATA_DIR / self.settings.model
         # Machine travel; replaced by the model's joint limits when SolidCraft connects.
-        self.axis_limits: tuple[tuple[float, float], ...] = MACHINE_LIMITS
+        # X, Y, Z, A, B; None for a rotary axis the model does not have.
+        self.axis_limits: tuple[tuple[float, float] | None, ...] = MACHINE_LIMITS + (None, None)
         self.client: ControlClient | None = None
         self.coordinate_index: dict[str, int] = {}
         self.client_lock = threading.Lock()
@@ -553,7 +638,7 @@ class CncControlApp:
         self.link_check_busy = False
         self.auto_connect_next = 0.0  # monotonic time of the next look for a running SolidCraft
         self.auto_connect_error = ""  # last failure of an automatic connect
-        self.position: tuple[float, ...] = (0.0,) * len(AXES)  # last position sent, mm
+        self.position: tuple[float, ...] = (0.0,) * len(ALL_AXES)  # last position sent, mm / deg
         self.tools: dict[int, str] = {}  # tool number -> body name in SolidCraft
         self.tool_data: dict[int, ToolData] = load_tool_files()
         self.current_tool: int | None = None  # 0 = empty spindle, None = unknown
@@ -621,7 +706,9 @@ class CncControlApp:
         self._build_tools_page(self.pages["F4"])
         self._build_conversational_page(self.pages["F5"])
         self._build_files_page(self.pages["F6"])
-        self.orientation = self.settings.orientation
+        # The screen layout is the app's (cnc_control.ini); older settings files had it.
+        self.orientation = (SCREEN_ORIENTATION if SCREEN_ORIENTATION in ORIENTATIONS
+                            else self.settings.orientation)
 
         for index, (key, _) in enumerate(PAGES, start=1):
             root.bind(f"<F{index}>", lambda _e, k=key: self.show_page(k))
@@ -630,8 +717,9 @@ class CncControlApp:
         root.bind("<Control-r>", lambda _e: self.rewind())
         root.bind("<Control-m>", lambda _e: self.toggle_mdi())
 
-        if settings_error:
-            self.status.set(settings_error)
+        notes = [note for note in (settings_error, self.defaults_report.summary()) if note]
+        if notes:
+            self.status.set(" ".join(notes))
         self.apply_orientation(self.orientation, save=False)
         self.show_page("F1")
         self._show_position(self.position)
@@ -680,6 +768,8 @@ class CncControlApp:
             if mode != self.run_mode or not self.run_blocks["note"].winfo_ismapped():
                 self.run_mode = mode
                 self._layout_run_page()
+        if key == "F6":
+            self._refresh_file_list()  # files added, renamed or deleted in Explorer meanwhile
         self.pages[key].tkraise()
         for name, button in self.tab_buttons.items():
             active = name == key
@@ -742,13 +832,35 @@ class CncControlApp:
         # Feed and tool
         feed_box = panel(page)
         feed_box.columnconfigure(1, weight=1)
-        label(feed_box, "Feed:", CYAN, 13).grid(row=0, column=0, sticky="w", padx=(8, 4))
+        # A and B (4th / 5th axis) above feed and tool, as on the MASSO; dimmed until
+        # the model has these axes.
+        rotary = tk.Frame(feed_box, bg=PANEL)
+        rotary.grid(row=0, column=0, columnspan=3, sticky="ew", padx=4, pady=(4, 2))
+        self.rotary_values: list[tk.Label] = []
+        self.rotary_zero_items: list[tuple[tk.Canvas, int, int]] = []
+        for index, axis in enumerate(ROTARY_AXES):
+            rotary.columnconfigure(index, weight=1, uniform="rotary")
+            cell = tk.Frame(rotary, bg=PANEL, highlightthickness=1, highlightbackground=EDGE)
+            cell.grid(row=0, column=index, sticky="ew", padx=2)
+            zero = tk.Canvas(cell, width=48, height=30, bg="#102326", highlightthickness=1,
+                             highlightbackground=EDGE)
+            zero.bind("<Button-1>", lambda _e, i=len(AXES) + index: self.zero_axis(i))
+            letter = zero.create_text(3, 16, text=axis, anchor="w", fill=MUTED, font=F(FONT, 15, "bold"))
+            corner = zero.create_text(46, 28, text="ZERO", anchor="se", fill=MUTED, font=F(FONT, 6))
+            self.rotary_zero_items.append((zero, letter, corner))
+            zero.pack(side=tk.LEFT, padx=(3, 2), pady=2)
+            label(cell, "deg", ORANGE, 8, "bold").pack(side=tk.RIGHT, padx=(2, 4))
+            value = label(cell, "0.000", MUTED, 14, "bold", anchor="e")
+            value.pack(side=tk.RIGHT, fill=tk.X, expand=True)
+            value.bind("<Button-1>", lambda _e, i=len(AXES) + index: self.set_axis_position(i))
+            self.rotary_values.append(value)
+        label(feed_box, "Feed:", CYAN, 13).grid(row=1, column=0, sticky="w", padx=(8, 4))
         self.feed_label = label(feed_box, "0, 100%", WHITE, 13)
-        self.feed_label.grid(row=0, column=1, sticky="w")
-        label(feed_box, "mm/min", ORANGE, 12).grid(row=0, column=2, sticky="e", padx=8)
-        label(feed_box, "Tool:", WHITE, 13).grid(row=1, column=0, sticky="w", padx=(8, 4), pady=(0, 4))
+        self.feed_label.grid(row=1, column=1, sticky="w")
+        label(feed_box, "mm/min", ORANGE, 12).grid(row=1, column=2, sticky="e", padx=8)
+        label(feed_box, "Tool:", WHITE, 13).grid(row=2, column=0, sticky="w", padx=(8, 4), pady=(0, 4))
         self.tool_label = label(feed_box, "?", WHITE, 13)
-        self.tool_label.grid(row=1, column=1, columnspan=2, sticky="w", pady=(0, 4))
+        self.tool_label.grid(row=2, column=1, columnspan=2, sticky="w", pady=(0, 4))
 
         # Spindle and machine coordinates
         boxes = tk.Frame(page, bg=BG)
@@ -771,6 +883,16 @@ class CncControlApp:
             value.grid(row=index, column=1, sticky="e")
             label(grid, "mm", ORANGE, 9).grid(row=index, column=2, sticky="e", padx=(6, 0))
             self.machine_values.append(value)
+        self.rotary_machine_values: list[tk.Label] = []
+        self.rotary_machine_letters: list[tk.Label] = []
+        for index, axis in enumerate(ROTARY_AXES, start=len(AXES)):
+            letter = label(grid, axis, MUTED, 10)
+            letter.grid(row=index, column=0, sticky="w")
+            self.rotary_machine_letters.append(letter)
+            value = label(grid, "0.000", MUTED, 10, anchor="e")
+            value.grid(row=index, column=1, sticky="e")
+            label(grid, "deg", ORANGE, 9).grid(row=index, column=2, sticky="e", padx=(6, 0))
+            self.rotary_machine_values.append(value)
 
         # Note line
         note = label(page, "", WHITE, 9, textvariable=self.status, anchor="nw", justify=tk.LEFT,
@@ -907,6 +1029,18 @@ class CncControlApp:
             button.bind("<ButtonRelease-1>", lambda _e: self.jog_release.set())
             self.jog_buttons.append(button)
         pad.columnconfigure(3, minsize=24)
+        # A and B jog buttons below X/Y and Z, as on the MASSO: greyed out when the
+        # model has no 4th / 5th axis. Steps and speed are in degrees there.
+        self.rotary_jog_buttons: list[tuple[tk.Button, int]] = []
+        for text, axis, direction, column in (("A-", 3, -1, 0), ("A+", 3, 1, 2),
+                                              ("B-", 4, -1, 4), ("B+", 4, 1, 5)):
+            button = flat_button(pad, text, None, font=F(FONT, 10), width=4, height=1,
+                                 state=tk.DISABLED)
+            button.configure(pady=6)
+            button.grid(row=3, column=column, padx=4, pady=(6, 3))
+            button.bind("<ButtonPress-1>", lambda _e, a=axis, d=direction: self._jog_pressed(a, d))
+            button.bind("<ButtonRelease-1>", lambda _e: self.jog_release.set())
+            self.rotary_jog_buttons.append((button, axis))
         probe = tk.Canvas(pad, width=40, height=40, bg=BTN, highlightthickness=1,
                           highlightbackground=EDGE, cursor="hand2")
         probe.create_rectangle(16, 6, 22, 24, fill=WHITE, outline="")
@@ -938,9 +1072,9 @@ class CncControlApp:
     def _layout_run_page(self) -> None:
         """Place the F2/F3 blocks like the MASSO G3 screen: status and DRO at the top,
         the toolpath view left below, and on the right spindle / machine, the note and
-        the program panel (F2: G code, buttons) or the jog panel (F3). The side panel
-        is too narrow for DRO and feed side by side, so the DRO takes the full width
-        and the feed box heads the right column."""
+        the program panel (F2: G code, buttons) or the jog panel (F3). Feed and tool
+        (with A and B) sit right of the DRO. The side panel has the same arrangement
+        in two equal columns, with a narrower DRO (see _apply_density)."""
         page = self.pages["F2"]
         blocks = self.run_blocks
         for block in blocks.values():
@@ -952,18 +1086,16 @@ class CncControlApp:
         lower = ("tabs", "body", "buttons") if self.run_mode == "program" else ("jog",)
         stretch = "body" if self.run_mode == "program" else "jog"
         space = 4 if self.orientation == "side" else 6
+        gutter = 4 if self.orientation == "side" else 8
         if self.orientation == "side":
             page.columnconfigure(0, weight=1, uniform="run")
             page.columnconfigure(1, weight=1, uniform="run")
-            blocks["top"].grid(row=0, column=0, columnspan=2, sticky="nsew", pady=(0, space))
-            rows = ("feed", "boxes", "note") + lower
         else:
             page.columnconfigure(0, weight=1)
-            blocks["top"].grid(row=0, column=0, sticky="nsew", padx=(0, 8), pady=(0, space))
-            blocks["feed"].grid(row=0, column=1, sticky="nsew", pady=(0, space))
-            rows = ("boxes", "note") + lower
-        blocks["view"].grid(row=1, column=0, rowspan=len(rows), sticky="nsew",
-                            padx=(0, space if self.orientation == "side" else 8))
+        blocks["top"].grid(row=0, column=0, sticky="nsew", padx=(0, gutter), pady=(0, space))
+        blocks["feed"].grid(row=0, column=1, sticky="nsew", pady=(0, space))
+        rows = ("boxes", "note") + lower
+        blocks["view"].grid(row=1, column=0, rowspan=len(rows), sticky="nsew", padx=(0, gutter))
         page.rowconfigure(1 + rows.index(stretch), weight=1)
         for row, name in enumerate(rows, start=1):
             gap = (space, 0) if name == "buttons" else ((0, 0) if name == "tabs" else (0, space))
@@ -990,9 +1122,9 @@ class CncControlApp:
                              highlightbackground=CYAN if active else EDGE)
         if save:
             try:
-                save_orientation(SETTINGS_FILE, orientation)
+                save_orientation(APP_CONFIG, orientation)
             except (OSError, ValueError) as exc:
-                self.status.set(f"Screen switched; not saved in {SETTINGS_FILE.name}: {exc}")
+                self.status.set(f"Screen switched; not saved in {APP_CONFIG.name}: {exc}")
 
     def _build_setup_page(self, page: tk.Frame) -> None:
         self.setup_cells: list[tk.Label] = []
@@ -1012,6 +1144,39 @@ class CncControlApp:
             button = flat_button(screen, text, lambda n=name: self.apply_orientation(n), width=22, height=2)
             button.pack(side=tk.LEFT, padx=(0, 8))
             self.orientation_buttons[name] = button
+        machine = tk.Frame(box, bg=PANEL)
+        machine.pack(anchor="w", padx=16, pady=(0, 16))
+        label(machine, "Machine", CYAN, 10).pack(side=tk.LEFT, padx=(0, 16))
+        self.machine_choice_buttons: dict[str, tk.Button] = {}
+        for name in MACHINES:
+            button = flat_button(machine, MACHINE_NAMES[name], lambda n=name: self.choose_machine(n),
+                                 width=22, height=2)
+            button.pack(side=tk.LEFT, padx=(0, 8))
+            active = name == MACHINE
+            button.configure(bg=TAB_ACTIVE if active else BTN,
+                             highlightbackground=CYAN if active else EDGE)
+            self.machine_choice_buttons[name] = button
+        folder = tk.Frame(box, bg=PANEL)
+        folder.pack(fill=tk.X, padx=16, pady=(0, 16))
+        folder.columnconfigure(1, weight=1)
+        label(folder, "Work folder", CYAN, 10).grid(row=0, column=0, sticky="w", padx=(0, 16))
+        label(folder, str(DATA_DIR), WHITE, 10, anchor="w").grid(row=0, column=1, sticky="w")
+        actions = tk.Frame(folder, bg=PANEL)
+        actions.grid(row=1, column=1, sticky="w", pady=(6, 0))
+        self.open_folder_button = flat_button(actions, "Open", self.open_work_folder, width=8)
+        self.open_folder_button.pack(side=tk.LEFT, padx=(0, 8))
+        self.restore_button = flat_button(actions, "Restore defaults...", self.open_restore_dialog,
+                                          width=18)
+        self.restore_button.pack(side=tk.LEFT, padx=(0, 8))
+        self.reset_button = flat_button(actions, "Reset all to defaults...", self.reset_all_defaults,
+                                        width=22)
+        self.reset_button.pack(side=tk.LEFT)
+        hint = label(folder, "Your settings, models, NC programs and tool files; every version uses "
+                             "this folder. Open shows it in Explorer. Restore puts chosen files back "
+                             "as shipped, Reset all every file; your versions go to backup\\ first, "
+                             "your own extra files stay.", MUTED, 9, wraplength=900, justify=tk.LEFT)
+        hint.grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self.wrapping_labels.append(hint)
         rows = [
             ("Version", f"{__version__}, released {RELEASE_DATE}"),
             ("Model", f"{self.design_file}  ([machine] model in the settings file)"),
@@ -1023,6 +1188,8 @@ class CncControlApp:
             ("Home / tool change", "  ".join(f"{a}{h:+g}" for a, h in zip(AXES, self._home())) + " mm"),
             ("Travel", ""),
             ("Tool files", f"{TOOLS_DIR}  ({len(self.tool_data)} tools)"),
+            ("Defaults", self._defaults_text()),
+            ("App folder", f"{HOME_DIR}  (program and defaults; may be replaced by updates)"),
         ]
         table = tk.Frame(box, bg=PANEL)
         table.pack(anchor="w", padx=16)
@@ -1039,6 +1206,187 @@ class CncControlApp:
                      MUTED, 9, wraplength=900, justify=tk.LEFT)
         keys.pack(anchor="w", padx=16, pady=16)
         self.wrapping_labels.append(keys)
+
+    # --- Machine and work folder (F1) -------------------------------------------
+
+    def _can_restart(self) -> bool:
+        if self.running or self.jogging or self.connecting or self.building_tool:
+            self.status.set("Wait until the machine has stopped.")
+            return False
+        return self._confirm_discard_changes()
+
+    def _restart(self, why: str) -> None:
+        """Start the control again (it reads the folders and settings at start) and close
+        this one. The new one connects to the running SolidCraft by itself."""
+        command, env = restart_command()
+        log.info("restart: %s", why)
+        try:
+            subprocess.Popen(command, cwd=os.getcwd(), close_fds=True, env=env)
+        except OSError as exc:
+            self.status.set(f"Saved, but the control could not restart ({exc}): start it again.")
+            return
+        self.stop_event.set()
+        self.jog_abort.set()
+        self.root.destroy()
+
+    def choose_machine(self, machine: str) -> None:
+        """F1 Machine: 3 axis / 5 axis. Each has its own settings file and model."""
+        if machine == MACHINE or not self._can_restart():
+            return
+        model = MACHINE_MODELS[machine]
+        if not messagebox.askokcancel(
+                "Machine", f"Switch to {MACHINE_NAMES[machine]}?\n\nThe control restarts with "
+                f"{settings_file_name(machine)} and opens its model (normally {model}) in SolidCraft.",
+                parent=self.root):
+            return
+        try:
+            save_machine(APP_CONFIG, machine)
+        except (OSError, ValueError) as exc:
+            self.status.set(f"Machine not switched: cannot write {APP_CONFIG}: {exc}")
+            return
+        self._restart(f"machine {machine}")
+
+    def open_work_folder(self) -> None:
+        """F1 Open: show the work folder in Windows Explorer."""
+        try:
+            os.startfile(DATA_DIR)  # type: ignore[attr-defined]  # Windows only
+        except (AttributeError, OSError) as exc:
+            self.status.set(f"Cannot open {DATA_DIR}: {exc}")
+
+    def _restore(self, sources: dict[str, Path], names: list[str], parent: tk.Misc) -> None:
+        """Restore names after the user confirmed: back up, copy, restart."""
+        if not self._can_restart():
+            return
+        stamp = time.strftime("%Y-%m-%d_%H%M%S")
+        restored, backup, errors = restore_defaults(DATA_DIR, sources, names, stamp)
+        log.info("restored defaults %s (backup %s); errors: %s", restored, backup, errors)
+        if errors:
+            messagebox.showerror("Restore defaults", f"Restored: {len(restored)} file(s).\n"
+                                 "Not restored:\n" + "\n".join(errors), parent=parent)
+        if not restored:
+            return
+        messagebox.showinfo("Restore defaults", f"Restored {len(restored)} file(s). Your versions "
+                            f"are in\n{backup}\n\nThe control restarts now.", parent=parent)
+        if isinstance(parent, tk.Toplevel):
+            parent.destroy()
+        self._restart(f"restored {len(restored)} default file(s)")
+
+    def reset_all_defaults(self) -> None:
+        """F1 Reset all: every default file back as shipped, after a warning."""
+        if self.running or self.jogging:
+            return
+        sources = default_sources(DEFAULTS_DIR)
+        try:
+            differing = differing_defaults(DATA_DIR, sources)
+        except OSError as exc:
+            self.status.set(f"Cannot compare with the defaults: {exc}")
+            return
+        locked = [name for name, _ in differing
+                  if name.lower().endswith(".sc") and lock_file(DATA_DIR / name).exists()]
+        names = [name for name, _ in differing if name not in locked]
+        if not names:
+            text = "All files of the work folder are the same as the defaults."
+            if locked:
+                text = f"Only models open in SolidCraft differ: {', '.join(locked)}. Close them there first."
+            messagebox.showinfo("Reset all to defaults", text, parent=self.root)
+            return
+        listing = "\n".join(f"  {name}" for name in names[:15])
+        if len(names) > 15:
+            listing += f"\n  ... and {len(names) - 15} more"
+        skipped = (f"\n\nNot reset (open in SolidCraft, close them first): {', '.join(locked)}"
+                   if locked else "")
+        if not messagebox.askyesno(
+                "Reset all to defaults - are you sure?",
+                f"Put ALL {len(names)} changed or missing default file(s) back as shipped?\n\n"
+                f"{listing}{skipped}\n\nYour G54, home and tool data in them are no longer used. "
+                f"Your versions are moved to {DATA_DIR / 'backup'} first; your own extra files "
+                "(e.g. your own NC programs) stay. The control restarts afterwards.",
+                icon=messagebox.WARNING, default=messagebox.NO, parent=self.root):
+            return
+        self._restore(sources, names, self.root)
+
+    def open_restore_dialog(self) -> None:
+        """F1 Restore defaults: choose files of the work folder to put back as shipped.
+        Nothing happens before the user has ticked files and confirmed a warning."""
+        if self.running or self.jogging:
+            return
+        sources = default_sources(DEFAULTS_DIR)
+        if not sources:
+            self.status.set(f"No default files: {DEFAULTS_DIR} is missing.")
+            return
+        self.status.set("Comparing your files with the defaults...")
+        self.root.update_idletasks()
+        try:
+            differing = differing_defaults(DATA_DIR, sources)
+        except OSError as exc:
+            self.status.set(f"Cannot compare with the defaults: {exc}")
+            return
+        self.status.set("")
+        if not differing:
+            messagebox.showinfo("Restore defaults", "All files of the work folder are the same as "
+                                "the defaults. Nothing to restore.", parent=self.root)
+            return
+        win = tk.Toplevel(self.root, bg=PANEL)
+        win.title("Restore defaults")
+        win.transient(self.root)
+        win.resizable(False, False)
+        win.grab_set()
+        label(win, "RESTORE DEFAULT FILES", CYAN, 11, "bold").grid(
+            row=0, column=0, columnspan=3, sticky="w", padx=12, pady=(10, 2))
+        label(win, f"These files in {DATA_DIR} differ from the defaults of this version or are "
+                   "missing. Tick the ones to put back as shipped. Your version of each is moved to "
+                   "backup\\<date time>\\ in the work folder first, so nothing is lost.",
+              MUTED, 9, justify=tk.LEFT, wraplength=520).grid(
+            row=1, column=0, columnspan=3, sticky="w", padx=12, pady=(0, 6))
+        rows = tk.Frame(win, bg=PANEL)
+        rows.grid(row=2, column=0, columnspan=3, sticky="w", padx=12)
+        choices: dict[str, tk.BooleanVar] = {}
+        notes = {"cnc_settings_3axis.ini": "your 3-axis G54, home, feeds",
+                 "cnc_settings_5axis.ini": "your 5-axis G54, home, feeds"}
+        for index, (name, state) in enumerate(differing):
+            locked = name.lower().endswith(".sc") and lock_file(DATA_DIR / name).exists()
+            note = notes.get(name, "")
+            if locked:
+                note = "open in SolidCraft: close it there first"
+            text = f"{name}  ({state}{', ' + note if note else ''})"
+            variable = tk.BooleanVar(value=False)
+            box = tk.Checkbutton(rows, text=text, variable=variable, bg=PANEL, fg=WHITE,
+                                 selectcolor="#050a0b", activebackground=PANEL,
+                                 activeforeground=WHITE, font=F(FONT, 9), anchor="w",
+                                 state=tk.DISABLED if locked else tk.NORMAL)
+            box.grid(row=index, column=0, sticky="w")
+            if not locked:
+                choices[name] = variable
+
+        def select_all() -> None:
+            on = not all(v.get() for v in choices.values())
+            for variable in choices.values():
+                variable.set(on)
+
+        def restore() -> None:
+            names = [name for name, variable in choices.items() if variable.get()]
+            if not names:
+                messagebox.showinfo("Restore defaults", "Tick the files to restore first.", parent=win)
+                return
+            listing = "\n".join(f"  {name}" for name in names[:15])
+            if len(names) > 15:
+                listing += f"\n  ... and {len(names) - 15} more"
+            if not messagebox.askyesno(
+                    "Restore defaults - are you sure?",
+                    f"Replace {len(names)} file(s) in the work folder with the defaults?\n\n{listing}\n\n"
+                    "Your versions are moved to the backup folder. Changes you made in them "
+                    "(e.g. G54 or tool data) are no longer used. The control restarts afterwards.",
+                    icon=messagebox.WARNING, default=messagebox.NO, parent=win):
+                return
+            self._restore(sources, names, win)
+
+        buttons = tk.Frame(win, bg=PANEL)
+        buttons.grid(row=3, column=0, columnspan=3, sticky="ew", padx=12, pady=10)
+        flat_button(buttons, "Select all / none", select_all, width=16).pack(side=tk.LEFT)
+        flat_button(buttons, "Close", win.destroy, width=10).pack(side=tk.RIGHT)
+        restore_button = flat_button(buttons, "Restore ticked files...", restore, width=20)
+        restore_button.configure(bg="#5a1f1f", activebackground=RED)
+        restore_button.pack(side=tk.RIGHT, padx=8)
 
     def _build_tools_page(self, page: tk.Frame) -> None:
         box = panel(page)
@@ -1161,6 +1509,18 @@ class CncControlApp:
             canvas.configure(width=width, height=height)
             canvas.coords(letter, 4, height // 2 + 1)
             canvas.coords(corner, width - 2, height - 3)
+        for value in self.dro_values:
+            value.configure(width=0 if compact else 9)  # side panel: as wide as the digits
+        for widget in (self.state_button, self.link_button):
+            widget.configure(width=13 if compact else 15)
+        width, height = (42, 24) if compact else (48, 30)
+        for canvas, letter, corner in self.rotary_zero_items:
+            canvas.configure(width=width, height=height)
+            canvas.coords(letter, 3, height // 2 + 1)
+            canvas.coords(corner, width - 2, height - 2)
+        jog_pady = 3
+        for button in self.jog_buttons + [b for b, _ in self.rotary_jog_buttons]:
+            button.configure(pady=jog_pady)
         ttk.Style(self.root).configure("Cnc.Treeview", rowheight=20 if compact else 24)
         for widget in self.top_labels:
             widget.pack_configure(padx=5 if compact else 10)
@@ -1170,8 +1530,8 @@ class CncControlApp:
             self.top_subtitle.pack(side=tk.LEFT)
         for button in self.machine_buttons.values():
             button.grid_configure(pady=2 if compact else 4)
-        self.run_blocks["note"].configure(height=2 if compact else 3)
-        self.gcode_view.configure(height=5 if compact else 10)
+        self.run_blocks["note"].configure(height=2)
+        self.gcode_view.configure(height=5 if compact else 8)
 
     def _layout_files_page(self) -> None:
         """F6: file list left of the editor (landscape) or above it (side panel)."""
@@ -1238,6 +1598,19 @@ class CncControlApp:
 
         for button in self.jog_buttons:  # stay enabled while held in continuous mode
             enable(button, connected and not self.running)
+        for button, axis in self.rotary_jog_buttons:
+            on = connected and not self.running and self._has_axis(axis)
+            enable(button, on)
+            button.configure(cursor="hand2" if on else "arrow")
+        for index, (zero, letter, corner) in enumerate(self.rotary_zero_items):
+            on = self._has_axis(len(AXES) + index)
+            zero.configure(cursor="hand2" if on and connected and idle else "arrow")
+            zero.itemconfigure(letter, fill=CYAN if on else MUTED)
+            zero.itemconfigure(corner, fill=WHITE if on else MUTED)
+            self.rotary_values[index].configure(fg=WHITE if on else MUTED,
+                                                cursor="hand2" if on else "arrow")
+            self.rotary_machine_values[index].configure(fg=WHITE if on else MUTED)
+            self.rotary_machine_letters[index].configure(fg=WHITE if on else MUTED)
         for button in ([self.home_button, self.origin_button, self.load_tool_button,
                         self.create_tool_button] + self.zero_buttons):
             enable(button, connected and idle)
@@ -1248,6 +1621,9 @@ class CncControlApp:
         for name in ("Go to Work Origin", "Jump to Line", "Rewind CTRL+R"):
             enable(self.machine_buttons[name], idle and (connected or name != "Go to Work Origin"))
         enable(self.mdi_run, connected and idle)
+        for button in (list(self.machine_choice_buttons.values())
+                       + [self.restore_button, self.reset_button]):
+            enable(button, idle and not self.connecting)
         for button in (self.load_button, self.browse_button, self.new_button, self.save_button,
                        self.save_as_button):
             enable(button, idle)
@@ -1284,7 +1660,7 @@ class CncControlApp:
 
         Only axes whose value changes are sent, unless force is set.
         """
-        if self.client is None or len(self.coordinate_index) != len(AXES):
+        if self.client is None or any(axis not in self.coordinate_index for axis in AXES):
             raise RuntimeError("SolidCraft is not connected.")
         with self.client_lock:
             self.drive_depth += 1
@@ -1298,16 +1674,17 @@ class CncControlApp:
 
     def _drive_axes(self, target: tuple[float, ...], force: bool) -> None:
         position = list(self.position)
-        axes = [index for index in range(len(AXES))
-                if force or abs(target[index] - position[index]) >= 1e-9]
+        axes = [index for index, axis in enumerate(ALL_AXES)
+                if axis in self.coordinate_index and index < len(target)
+                and (force or abs(target[index] - position[index]) >= 1e-9)]
         if not axes:
             self._ui(self._show_position, self.position)
             return
         commands = [{
             "command": "joint.drive",
             "params": {
-                "joint": AXIS_JOINTS[AXES[index]],
-                "index": self.coordinate_index[AXES[index]],
+                "joint": AXIS_JOINTS[ALL_AXES[index]],
+                "index": self.coordinate_index[ALL_AXES[index]],
                 "value": round(target[index], 4),
                 "quiet": True,
             },
@@ -1328,7 +1705,7 @@ class CncControlApp:
                     raise RuntimeError("SolidCraft returned an unexpected batch result.")
         first_contact: tuple[str, Any] | None = None
         for index, result in zip(axes, results):
-            axis = AXES[index]
+            axis = ALL_AXES[index]
             errors = result.get("errors", []) if isinstance(result, dict) else []
             if errors:
                 raise RuntimeError(f"{axis}: " + "; ".join(str(error) for error in errors))
@@ -1355,8 +1732,10 @@ class CncControlApp:
         self._ui(self._show_position, self.position)
 
     def _poll_model_position(self) -> None:
-        """Read the joints back while idle (Tk thread): the DRO follows mouse drags in CAD."""
-        if (self.client is not None and not self.running and not self.jogging
+        """Read the joints back while idle or in Feedhold (Tk thread): the DRO follows
+        mouse drags in CAD."""
+        if (self.client is not None and (not self.running or self.hold_event.is_set())
+                and not self.jogging
                 and not self.model_poll_busy and self.drive_depth == 0):
             self.model_poll_busy = True
             threading.Thread(target=self._read_model_position, daemon=True).start()
@@ -1388,8 +1767,8 @@ class CncControlApp:
         if lost and client is not None and self.client is client and not self.running and not self.jogging:
             self._lost_connection(lost)
             return
-        if (position is None or self.running or self.jogging or self.drive_depth
-                or serial != self.drive_serial):
+        if (position is None or (self.running and not self.hold_event.is_set()) or self.jogging
+                or self.drive_depth or serial != self.drive_serial):
             return  # the GUI moved the machine meanwhile: its own position is newer
         if all(abs(a - b) < 1e-4 for a, b in zip(position, self.position)):
             return
@@ -1408,8 +1787,17 @@ class CncControlApp:
         self.probe_icon.configure(bg=LAMP_ON if on else BTN,
                                   highlightbackground=LAMP_ON if on else EDGE)
 
+    def _has_axis(self, axis: int) -> bool:
+        """The model has this axis (X, Y, Z always; A, B if it has their joints)."""
+        return axis < len(AXES) or (self.axis_limits[axis] is not None
+                                    and ALL_AXES[axis] in self.coordinate_index)
+
     def _show_travel(self, from_model: bool) -> None:
         text = "  ".join(f"{a} {lo:g}..{hi:g}" for a, (lo, hi) in zip(AXES, self.axis_limits)) + " mm"
+        for axis, limits in zip(ROTARY_AXES, self.axis_limits[len(AXES):]):
+            if limits is not None:
+                text += f"  {axis} " + ("endless" if limits == NO_LIMITS
+                                         else f"{limits[0]:g}..{limits[1]:g} deg")
         self.travel_label.configure(
             text=text + ("  (joint limits of the model)" if from_model else "  (until connected)"))
 
@@ -1425,13 +1813,17 @@ class CncControlApp:
 
     def _work_limits(self) -> tuple[tuple[float, float], ...]:
         """The machine travel in work coordinates."""
-        return tuple((lo - o, hi - o) for (lo, hi), o in zip(self.axis_limits, self.work_offset))
+        return tuple(None if lim is None else (lim[0] - o, lim[1] - o)
+                     for lim, o in zip(self.axis_limits, self.work_offset))
 
     def _show_position(self, position: tuple[float, ...]) -> None:
         work = self._work(position)
-        for index, value in enumerate(position):
+        for index, value in enumerate(position[:len(AXES)]):
             self.dro_values[index].configure(text=f"{work[index]:.3f}")
             self.machine_values[index].configure(text=f"{value:.3f}")
+        for index, value in enumerate(position[len(AXES):]):
+            self.rotary_values[index].configure(text=f"{work[len(AXES) + index]:.3f}")
+            self.rotary_machine_values[index].configure(text=f"{value:.3f}")
         if self.running:
             point = (work[0], work[1])
             if not self.trail or math.dist(self.trail[-1], point) > 0.05:
@@ -1494,7 +1886,9 @@ class CncControlApp:
             (x0, x1), (y0, y1) = self._work_limits()[:2]
         span_x = max(x1 - x0, 20.0)
         span_y = max(y1 - y0, 20.0)
-        scale = min((width - 60) / span_x, (height - 60) / span_y)
+        # a canvas not laid out yet (page hidden, window withdrawn) is tiny: keep the
+        # scale positive, a negative one mirrors the view and loses the tool
+        scale = min(max(width - 60, 10) / span_x, max(height - 60, 10) / span_y)
         return scale, (x0 + x1) / 2, (y0 + y1) / 2, width, height
 
     def _to_canvas(self, x: float, y: float) -> tuple[float, float]:
@@ -1528,9 +1922,11 @@ class CncControlApp:
         view.create_text(30, height - 80, text="Y", fill="#3ddc54", font=F(FONT, 9, "bold"))
         view.create_text(12, 12, anchor="nw", fill=MUTED, font=F(FONT, 9), width=self.transform[3] - 24,
                          text="2D view  ·  yellow: feed  ·  white dotted: rapid  ·  cyan: travelled")
-        self._draw_tool()
+        self._draw_tool(redraw=False)
 
-    def _draw_tool(self) -> None:
+    def _draw_tool(self, redraw: bool = True) -> None:
+        """Draw the tool; when it has left the view, redraw the view around it (once:
+        _draw_view calls this with redraw=False)."""
         if not hasattr(self, "transform"):
             return
         view = self.view
@@ -1545,7 +1941,7 @@ class CncControlApp:
         view.create_oval(x - radius, y - radius, x + radius, y + radius, outline=CYAN, width=2, tags="tool")
         view.create_line(x - radius - 6, y, x + radius + 6, y, fill=CYAN, tags="tool")
         view.create_line(x, y - radius - 6, x, y + radius + 6, fill=CYAN, tags="tool")
-        if not (0 <= x <= self.transform[3] and 0 <= y <= self.transform[4]):
+        if redraw and not (0 <= x <= self.transform[3] and 0 <= y <= self.transform[4]):
             self._draw_view()
 
     def _schedule_preview(self) -> None:
@@ -1603,6 +1999,19 @@ class CncControlApp:
         started = time.monotonic()
         try:
             client = found or find_running_solidcraft()
+            if client is None and solidcraft_running():
+                # Busy (loading, a dialog open) or just starting: give it time rather
+                # than start a second SolidCraft next to it.
+                self._ui(self.status.set, "SolidCraft is running: waiting for its control channel...")
+                end = time.monotonic() + RUNNING_SOLIDCRAFT_WAIT_S
+                while client is None and time.monotonic() < end:
+                    time.sleep(1.0)
+                    client = find_running_solidcraft()
+                if client is None:
+                    raise RuntimeError(
+                        "SolidCraft is running, but its control channel does not answer, so no "
+                        "second one is started. Close SolidCraft (all windows) and click Start / "
+                        "Connect SolidCraft again.")
             if client is not None:
                 reused = True
             else:
@@ -1615,7 +2024,8 @@ class CncControlApp:
                 client = self._wait_for_control_channel(port)
                 log.info("control channel answered after %.1f s", time.monotonic() - started)
             client.timeout = CLIENT_TIMEOUT_S
-            coordinate_index, positions, limits = self._wait_for_model(client, reused)
+            opened = reused and self._show_model(client)
+            coordinate_index, positions, limits = self._wait_for_model(client, reused and not opened)
             log.info("model ready after %.1f s", time.monotonic() - started)
             design = client.execute(
                 "document.inspect",
@@ -1633,19 +2043,53 @@ class CncControlApp:
         self._ui(self._connected, client, coordinate_index, positions, reused, tools, current_tool,
                  limits)
 
+    def _show_model(self, client: ControlClient) -> bool:
+        """A running SolidCraft: make the machine's model the active design (worker thread).
+        Shows its tab when it is open, else opens it in a new tab (True)."""
+        target = os.path.normcase(str(self.design_file.resolve()))
+        listing = client.execute("document.list", {})
+        documents = listing.get("documents", []) if isinstance(listing, dict) else []
+        for document in documents if isinstance(documents, list) else []:
+            path = document.get("path") if isinstance(document, dict) else None
+            if path and os.path.normcase(str(Path(path).resolve())) == target:
+                if not document.get("active") or listing.get("start_page"):
+                    log.info("showing the open model %s", path)
+                    client.execute("document.activate", {"document_id": document["document_id"]})
+                return False
+        if not self.design_file.is_file():
+            raise RuntimeError(f"model not found: {self.design_file}")
+        self._ui(self.status.set, f"Opening {self.design_file.name} in SolidCraft...")
+        log.info("opening %s in the running SolidCraft", self.design_file)
+        client.timeout = MODEL_LOAD_TIMEOUT_S  # opening a large model takes long on a slow PC
+        try:
+            result = client.execute("doc.open", {"path": str(self.design_file), "new_tab": True})
+        finally:
+            client.timeout = CLIENT_TIMEOUT_S
+        elsewhere = result.get("open_elsewhere") if isinstance(result, dict) else None
+        if elsewhere:
+            log.warning("%s is also open in another SolidCraft: %s", self.design_file.name, elsewhere)
+        return True
+
     def _inspect_axes(
         self, client: ControlClient, reused: bool,
     ) -> tuple[dict[str, int], list[float | None], list[tuple[float, float] | None]]:
-        """Slider index, position and limits of the x-, y- and z-axis joints."""
+        """Coordinate index, position and limits of the x-, y- and z-axis joints, and of
+        the a-axis / b-axis joints if the model has them (else they are left out of
+        coordinate_index, position 0 and limits None)."""
         coordinate_index: dict[str, int] = {}
         positions: list[float | None] = []
         limits: list[tuple[float, float] | None] = []
-        for axis in AXES:
+        for axis in ALL_AXES:
             joint = AXIS_JOINTS[axis]
+            rotary = axis in ROTARY_AXES
             try:
                 inspection = client.execute("joint.inspect", {"joint": joint})
-                coordinate_index[axis] = find_slider_index(inspection, joint)
+                coordinate_index[axis] = find_slider_index(inspection, joint, rotary)
             except RuntimeError as exc:
+                if rotary:  # a 3-axis model: no 4th / 5th axis
+                    positions.append(0.0)
+                    limits.append(None)
+                    continue
                 if not reused:
                     raise
                 raise RuntimeError(
@@ -1654,7 +2098,8 @@ class CncControlApp:
                     "close SolidCraft and click again."
                 ) from exc
             positions.append(read_joint_position(inspection, joint, coordinate_index[axis]))
-            limits.append(read_joint_limits(inspection, joint, coordinate_index[axis]))
+            joint_limits = read_joint_limits(inspection, joint, coordinate_index[axis])
+            limits.append(joint_limits or NO_LIMITS if rotary else joint_limits)
         return coordinate_index, positions, limits
 
     def _wait_for_model(
@@ -1699,6 +2144,22 @@ class CncControlApp:
         detail = f" Last error: {last_error}" if last_error else ""
         raise RuntimeError(f"Timed out after {CONNECT_TIMEOUT_S} s waiting for SolidCraft's "
                            f"control channel.{detail}")
+
+    def _defaults_text(self) -> str:
+        """F1: the release's defaults\\ folder and which of the user's files differ from it."""
+        if not DEFAULTS_DIR.is_dir():
+            return "none (the files of this folder are used as they are)"
+        report = self.defaults_report
+        if report.errors:
+            return f"{DEFAULTS_DIR}: could not copy {'; '.join(report.errors)}"
+        if DEV_SOURCE_DIR is not None:
+            where = f"{DEFAULTS_DIR} (refreshed from {DEV_SOURCE_DIR.name} at the start)"
+        else:
+            where = str(DEFAULTS_DIR)
+        if not report.differs:
+            return f"{where}: your files match the defaults or are your own"
+        return (f"{where}: yours kept, they differ from the defaults: "
+                f"{', '.join(report.differs)}")
 
     # --- Link check ---------------------------------------------------------------
 
@@ -1812,17 +2273,20 @@ class CncControlApp:
         self.auto_connect_error = ""
         log.info("connected on port %s (%s)", client.port, "running SolidCraft" if reused else "started")
         self._set_link("online")
-        if limits and all(limits):
-            self.axis_limits = tuple(limits)  # type: ignore[arg-type]
-            self._show_travel(from_model=True)
         self.coordinate_index = coordinate_index
+        if limits and all(limits[:len(AXES)]):
+            self.axis_limits = tuple(limits) + (None,) * (len(ALL_AXES) - len(limits))
+            self._show_travel(from_model=True)
+        else:
+            self.axis_limits = tuple(self.axis_limits[:len(AXES)]) + tuple(
+                (limits or [])[len(AXES):] or (None, None))
         self.tools = dict(tools or {})
         self.current_tool = current_tool
         how = "Connected to running SolidCraft" if reused else "Connected to SolidCraft"
         position = []
         reset_axes = []
         for index, value in enumerate(positions):
-            low, high = self.axis_limits[index]
+            low, high = self.axis_limits[index] or NO_LIMITS
             if value is not None and low <= value <= high:
                 position.append(value)
             else:
@@ -1831,7 +2295,10 @@ class CncControlApp:
         self.position = tuple(position)
         if reset_axes:
             threading.Thread(target=self._sync_model, daemon=True).start()
-        note = f" {', '.join(AXES[i] for i in reset_axes)} set to 0 mm." if reset_axes else ""
+        note = f" {', '.join(ALL_AXES[i] for i in reset_axes)} set to 0." if reset_axes else ""
+        rotary = [axis for index, axis in enumerate(ALL_AXES) if index >= len(AXES) and self._has_axis(index)]
+        if rotary:
+            note += f" Rotary axes: {', '.join(rotary)}."
         outside = [f"{a}{h:+g}" for a, h, (lo, hi) in zip(AXES, self._home(), self.axis_limits)
                    if not lo <= h <= hi]
         if outside:
@@ -2027,7 +2494,7 @@ class CncControlApp:
         released (continuous) or the travel ends (worker thread)."""
         message = ""
         try:
-            low, high = self.axis_limits[axis]
+            low, high = self.axis_limits[axis] or NO_LIMITS
             position = self.position[axis]
             end = high if direction > 0 else low
             if distance is not None:
@@ -2037,7 +2504,7 @@ class CncControlApp:
                 if distance is None and self.jog_release.is_set():
                     break
                 now = time.monotonic()
-                speed = self.settings.rapid_feed * self.jog_speed_pct / 100  # mm/min
+                speed = self.settings.rapid_feed * self.jog_speed_pct / 100  # mm (deg) / min
                 position += direction * speed * (now - last) / 60.0
                 last = now
                 done = (position - end) * direction >= 0
@@ -2048,12 +2515,13 @@ class CncControlApp:
                 self._drive(tuple(target))
                 if done:
                     if distance is None:
-                        message = f"{AXES[axis]} reached the end of its travel ({end:+g} mm machine)."
+                        message = (f"{ALL_AXES[axis]} reached the end of its travel "
+                                   f"({end:+g} {axis_unit(axis)} machine).")
                     break
                 self.jog_abort.wait(UPDATE_INTERVAL_S)
         except ProbeContact as contact:
             work = self._work(contact.position)
-            message = (f"PROBE TRIGGERED: jog {AXES[axis]} stopped at work {format_position(work)} "
+            message = (f"PROBE TRIGGERED: jog {ALL_AXES[axis]} stopped at work {format_position(work)} "
                        f"(machine {format_position(contact.position)}) mm. Jog back to clear it.")
         except (OSError, RuntimeError, ValueError) as exc:
             message = f"Jog stopped: {exc}"
@@ -2067,27 +2535,33 @@ class CncControlApp:
 
     def zero_axis(self, axis: int) -> None:
         """Axis Zero: the current position becomes 0 of this axis (G54 work offset)."""
-        if self.client is None or self.running or self.jogging:
+        if self.client is None or self.running or self.jogging or not self._has_axis(axis):
             return
         self._set_work_axis(axis, self.position[axis])
-        self.status.set(f"{AXES[axis]} zeroed: work zero at machine {AXES[axis]}{self.position[axis]:+.3f} mm.")
+        name = ALL_AXES[axis]
+        self.status.set(f"{name} zeroed: work zero at machine {name}{self.position[axis]:+.3f} {axis_unit(axis)}.")
 
     def set_axis_position(self, axis: int) -> None:
         """Click on a DRO value: type the work position the tool is at now."""
-        if self.client is None or self.running or self.jogging:
+        if self.client is None or self.running or self.jogging or not self._has_axis(axis):
             return
+        name, unit = ALL_AXES[axis], axis_unit(axis)
         value = simpledialog.askfloat(
-            "Set axis position", f"Work position of {AXES[axis]} here (mm):",
+            "Set axis position", f"Work position of {name} here ({unit}):",
             initialvalue=round(self._work()[axis], 3), parent=self.root)
         if value is None:
             return
         self._set_work_axis(axis, self.position[axis] - value)
-        self.status.set(f"{AXES[axis]} set to {value:+.3f} mm (work offset {self.work_offset[axis]:+.3f} mm).")
+        self.status.set(f"{name} set to {value:+.3f} {unit} (work offset {self.work_offset[axis]:+.3f} {unit}).")
 
     def _set_work_axis(self, axis: int, offset: float) -> None:
         values = list(self.work_offset)
         values[axis] = round(offset, 4)
-        self.work_offset = tuple(values)
+        self._apply_work_offset(tuple(values))
+
+    def _apply_work_offset(self, offset: tuple[float, ...]) -> None:
+        """New G54 (Axis Zero, probing or G10 L2 P1): save it and show it (Tk thread)."""
+        self.work_offset = tuple(offset)
         try:
             save_work_offset(SETTINGS_FILE, self.work_offset)
         except OSError as exc:
@@ -2224,12 +2698,13 @@ class CncControlApp:
     def _move_machine(self, target: tuple[float, ...], feed: float, probing: bool = False) -> bool:
         """Move straight to a machine position. With probing, a touch ends the move and
         True is returned; otherwise a touch raises ProbeContact (a collision)."""
-        for index, (low, high) in enumerate(self.axis_limits):
+        for index, (low, high) in enumerate(self.axis_limits[:len(AXES)]):
             if not low - 1e-6 <= target[index] <= high + 1e-6:
                 raise RuntimeError(f"{AXES[index]}{target[index]:+.3f} mm is outside the travel "
                                    f"{low:g} to {high:g} mm.")
         try:
-            self._execute_move(Move(0, self.position, tuple(target), feed, False), (0.0, 0.0, 0.0))
+            self._execute_move(Move(0, self.position, tuple(target), feed, False),
+                               (0.0,) * len(self.position))
         except ProbeContact:
             if probing:
                 return True
@@ -2334,11 +2809,21 @@ class CncControlApp:
         self.editor.yview(*args)
 
     def _refresh_file_list(self) -> None:
+        """Read nc_programms\\ again (at start, after Save and whenever F6 is shown),
+        keeping the selected file selected and the list's scroll position."""
+        selection = self.file_list.curselection()
+        selected = self.file_paths[selection[0]] if selection and getattr(self, "file_paths", None) else None
+        top = self.file_list.yview()[0]
         patterns = ("*.nc", "*.ngc", "*.tap", "*.gcode")
         self.file_paths = list_nc_programs(PROGRAMS_DIR, patterns)
         self.file_list.delete(0, tk.END)
         for path in self.file_paths:
             self.file_list.insert(tk.END, path.relative_to(PROGRAMS_DIR).as_posix())
+        self.file_list.yview_moveto(top)
+        if selected in self.file_paths:
+            index = self.file_paths.index(selected)
+            self.file_list.selection_set(index)
+            self.file_list.activate(index)
 
     def load_selected_file(self) -> None:
         selection = self.file_list.curselection()
@@ -2451,6 +2936,7 @@ class CncControlApp:
             available_tools=set(self.tools) if self.client else None,
             start_tool=self.current_tool,
             modal_log=modal_log,
+            work_offset=self.work_offset,
             **resume,
         )
 
@@ -2495,16 +2981,26 @@ class CncControlApp:
         tool = modal_log[max(before)].tool if before else self.current_tool
         start = next((s.start for s in rest if isinstance(s, (Move, Arc))), None)
         approach: list[Step] = []
-        safe_z = self.settings.home_z - self.work_offset[2]
-        here = self._work()
+        offset = self.work_offset
+        # A G10 L2 P1 before the start line still applies: the rest is in its coordinates.
+        offsets = [s for s in steps if isinstance(s, SetWorkOffset) and s.line < line]
+        if offsets:
+            offset = offsets[-1].offset
+            approach.append(offsets[-1])
+        safe_z = self.settings.home_z - offset[2]
+        here = tuple(round(p - o, 9) + 0.0 for p, o in zip(self.position, offset))
         if start is not None and start != here:
             approach += home_moves(here, (here[0], here[1], safe_z), self.settings.rapid_feed)
-            here = (here[0], here[1], safe_z)
+            here = (here[0], here[1], safe_z, *here[3:])
         if tool is not None and tool != self.current_tool:
             approach.append(ToolChange(0, tool))
         if start is not None and start != here:
-            approach += [Move(0, here, (start[0], start[1], safe_z), self.settings.rapid_feed, True),
-                         Move(0, (start[0], start[1], safe_z), start, self.settings.rapid_feed, True)]
+            # A/B turn at the safe height, then X/Y over the start, then Z down.
+            turned = (here[0], here[1], safe_z, *start[3:])
+            above = (start[0], start[1], safe_z, *start[3:])
+            approach += [Move(0, here, turned, self.settings.rapid_feed, True),
+                         Move(0, turned, above, self.settings.rapid_feed, True),
+                         Move(0, above, start, self.settings.rapid_feed, True)]
             approach = [m for m in approach if not isinstance(m, Move) or m.start != m.end]
         return approach + rest
 
@@ -2564,7 +3060,8 @@ class CncControlApp:
     def go_to_work_origin(self) -> None:
         if self.client is None or self.running:
             return
-        target = (self.work_offset[0], self.work_offset[1], self.settings.home_z)  # machine
+        target = (self.work_offset[0], self.work_offset[1], self.settings.home_z,
+                  *self.position[len(AXES):])  # machine; A/B stay
         if all(abs(a - b) < 1e-9 for a, b in zip(target, self.position)):
             self.status.set("Already at the work origin.")
             return
@@ -2580,7 +3077,8 @@ class CncControlApp:
         self._start_motion(home_moves(self.position, home, self.settings.rapid_feed), "Homing")
 
     def _home(self) -> tuple[float, ...]:
-        return (self.settings.home_x, self.settings.home_y, self.settings.home_z)
+        # A and B home at machine 0
+        return (self.settings.home_x, self.settings.home_y, self.settings.home_z, 0.0, 0.0)
 
     def toggle_mdi(self) -> None:
         if self.mdi_frame.winfo_ismapped():
@@ -2635,7 +3133,7 @@ class CncControlApp:
     _current_feed = 0.0
 
     def _start_motion(self, steps: list[Step], what: str, count_job: bool = False,
-                      offset: tuple[float, ...] = (0.0, 0.0, 0.0)) -> None:
+                      offset: tuple[float, ...] = (0.0,) * len(ALL_AXES)) -> None:
         """Run steps on a worker thread. Their coordinates plus offset are machine
         positions (offset = the G54 work offset for programs, 0 for Home)."""
         if self.jogging:
@@ -2662,8 +3160,41 @@ class CncControlApp:
         self.status.set(f"{where}: {text}")
 
     def _wait_while_held(self) -> None:
+        """Wait in Feedhold (worker thread). The machine may be dragged in CAD meanwhile
+        (the DRO follows it): Cycle Start then first goes back to where it was held."""
+        held_at = tuple(self.position)
         while self.hold_event.is_set() and not self.stop_event.is_set():
             self.stop_event.wait(0.05)
+        if not self.stop_event.is_set():
+            self._return_to_hold_position(held_at)
+
+    def _model_position_now(self) -> tuple[float, ...]:
+        """The joints as SolidCraft has them now (worker thread); the GUI's position if
+        they cannot be read."""
+        client = self.client
+        if client is None:
+            return tuple(self.position)
+        try:
+            with self.client_lock:
+                return read_axis_positions(client.execute("joint.inspect", {}), self.coordinate_index)
+        except (OSError, RuntimeError, ValueError):
+            return tuple(self.position)
+
+    def _return_to_hold_position(self, held_at: tuple[float, ...]) -> None:
+        """After Feedhold: if the machine was moved (dragged in CAD), rapid back to where
+        the program stopped, Z up first (as Home), before the program goes on."""
+        now = self._model_position_now()
+        if all(abs(a - b) < 1e-3 for a, b in zip(now, held_at)):
+            return
+        self.position = now
+        self._ui(self._show_position, now)
+        self._ui(self.status.set, f"Back to where Feedhold stopped: machine {format_position(held_at)}.")
+        log.info("resume after feedhold: from %s back to %s", format_position(now), format_position(held_at))
+        zero = (0.0,) * len(held_at)
+        for move in home_moves(now, held_at, self.settings.rapid_feed):
+            self._execute_move(move, zero)
+            if self.stop_event.is_set():
+                return
 
     def _execute(self, steps: list[Step], what: str, count_job: bool,
                  offset: tuple[float, ...]) -> None:
@@ -2688,6 +3219,13 @@ class CncControlApp:
                 if isinstance(step, Dwell):
                     self._ui(self._on_step, step, where, f"dwell {step.seconds:g} s")
                     self.stop_event.wait(step.seconds)
+                elif isinstance(step, SetWorkOffset):
+                    # G10 L2 P1: the following steps are relative to the new zero.
+                    offset = step.offset
+                    self.work_offset = tuple(step.offset)
+                    self._ui(self._on_step, step, where,
+                             f"G54 set to machine {format_position(step.offset)}")
+                    self._ui(self._apply_work_offset, step.offset)
                 elif isinstance(step, ToolChange):
                     new = "no tool" if step.tool == 0 else f"T{step.tool}"
                     old = "?" if self.current_tool is None else (
@@ -2705,7 +3243,8 @@ class CncControlApp:
                         kind = "rapid" if step.rapid else "linear"
                     if isinstance(step, Probe):
                         kind = "G38.2 probe" if step.must_touch else "G38.3 probe"
-                    text = f"{kind} to {format_position(step.end)} ({step.length:.2f} mm)"
+                    unit = "deg" if is_rotary_only(step.start, step.end) else "mm"
+                    text = f"{kind} to {format_position(step.end)} ({step.length:.2f} {unit})"
                     self._ui(self._on_step, step, where, text)
                     if isinstance(step, Probe):
                         rest = self._run_probe_step(step, offset)
@@ -2853,15 +3392,46 @@ def system_description() -> str:
 
 
 def main() -> None:
+    first_start = not DATA_DIR.exists()
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
     setup_log()
     log.info("start %s (%s) on %s, Python %s", __version__, RELEASE_DATE, system_description(),
              platform.python_version())
+    log.info("app folder %s, work folder %s, machine %s", HOME_DIR, DATA_DIR, MACHINE)
+    taken_over: list[str] = []
+    if first_start:
+        # A new work folder: take over the files an earlier version (1.5.0 and before)
+        # kept next to the exe, before the defaults fill the rest. Copied, not moved.
+        log.info("first start: work folder %s created", DATA_DIR)
+        earlier = earlier_app_dir(HOME_DIR) if HOME_DIR.resolve() != DATA_DIR.resolve() else None
+        if earlier is not None:
+            taken_over, errors = copy_earlier_files(earlier, DATA_DIR, earlier_files(earlier))
+            if taken_over or errors:
+                log.info("earlier files taken over from %s: %s; errors: %s", earlier,
+                         ", ".join(taken_over), errors)
+    if DEV_SOURCE_DIR is not None:
+        # Development: as if the project's app_virtual_cnc had been released and unzipped
+        # over dev_install\\: its defaults\\ follows app_virtual_cnc.
+        try:
+            refreshed = refresh_defaults(DEV_SOURCE_DIR, DEFAULTS_DIR)
+            if refreshed:
+                log.info("defaults refreshed from %s: %s", DEV_SOURCE_DIR, ", ".join(refreshed))
+        except OSError as exc:
+            log.warning("defaults not refreshed from %s: %s", DEV_SOURCE_DIR, exc)
+    report = sync_defaults(DATA_DIR, sources=default_sources(DEFAULTS_DIR))  # before anything reads the user's files
+    if first_start:
+        report.notes.insert(0, f"work folder {DATA_DIR} created"
+                            + (f", {len(taken_over)} file(s) of the earlier version taken over"
+                               if taken_over else ""))
+    for kind in ("notes", "copied", "updated", "newer_default", "differs", "errors"):
+        if getattr(report, kind):
+            log.info("defaults %s: %s", kind, ", ".join(getattr(report, kind)))
     root = tk.Tk()
     root.report_callback_exception = lambda kind, value, trace: log.error(
         "unhandled error", exc_info=(kind, value, trace))
     log.info("screen %d x %d (Tk units), %.0f dpi", root.winfo_screenwidth(),
              root.winfo_screenheight(), root.winfo_fpixels("1i"))
-    CncControlApp(root)
+    CncControlApp(root, report)
     root.mainloop()
     log.info("closed")
 

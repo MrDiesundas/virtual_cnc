@@ -1,4 +1,5 @@
-"""Interpreter for three-axis (X, Y, Z) NC programs, following RS-274/NGC (ISO 6983) G-code.
+"""Interpreter for NC programs (X, Y, Z and the rotary axes A, B), following RS-274/NGC
+(ISO 6983) G-code.
 
 The program is compiled into a list of motion and dwell steps before anything moves,
 so syntax errors and soft-limit violations are reported before the machine starts.
@@ -19,6 +20,14 @@ Supported:
         Applies to its own block only (the motion mode stays). Where the touch happens
         is only known while running: the caller compiles the rest of the program
         again from there (first_line, initial_state).
+    A / B  rotary axes in degrees (4th / 5th axis), only when the caller's start
+        position has them (5 values) and their limits are not None. G0 / G1 move them
+        together with X/Y/Z; with X/Y/Z the feed is the speed along the X/Y/Z path and
+        A/B follow in step, a move of A/B alone runs at F degrees per minute (G0: at
+        the rapid feed in degrees per minute). Not in G2/G3 arcs or G38 probe moves.
+    G10 L2 P1  set the G54 work offset: X/Y/Z (and A/B) give the machine position of
+        the work zero (absolute, in program units); axes not given keep their offset.
+        Needs the caller's work_offset. The following blocks use the new zero.
     G4  dwell (P = seconds)     G20 / G21  inch / millimetre units
     G90 / G91  absolute / incremental distance mode
     G94 feed per minute (the only feed mode)
@@ -47,8 +56,10 @@ RAPID_FEED_MM_PER_MIN = 5000.0  # used when the caller gives no rapid feed
 NO_OP_G_CODES = {17.0, 40.0, 49.0, 54.0, 61.0, 64.0, 80.0, 94.0}
 NO_OP_M_CODES = {3, 4, 5, 7, 8, 9}
 IGNORED_WORDS = {"N"}
-AXES = ("X", "Y", "Z")
-OTHER_AXES = set("ABCUVW")
+AXES = ("X", "Y", "Z")  # linear axes, mm
+ROTARY_AXES = ("A", "B")  # rotary axes, degrees; a position has them as values 4 and 5
+ALL_AXES = AXES + ROTARY_AXES
+OTHER_AXES = set("CUVW")
 WORD_RE = re.compile(r"([A-Za-z])\s*([+-]?(?:\d+\.?\d*|\.\d+))")
 
 
@@ -58,17 +69,28 @@ class NcError(ValueError):
         self.line = line
 
 
+def travel(start: tuple[float, ...], end: tuple[float, ...]) -> float:
+    """Length of a straight move: along X/Y/Z in mm, or for a move of the rotary
+    axes alone the angle in degrees (the feed is then degrees per minute)."""
+    linear = math.dist(start[:3], end[:3])
+    return linear if linear > 1e-9 else math.dist(start[3:], end[3:])
+
+
+def is_rotary_only(start: tuple[float, ...], end: tuple[float, ...]) -> bool:
+    return math.dist(start[:3], end[:3]) <= 1e-9 and math.dist(start[3:], end[3:]) > 1e-9
+
+
 @dataclass(frozen=True)
 class Move:
     line: int
-    start: tuple[float, ...]  # (X, Y, Z) mm
-    end: tuple[float, ...]  # (X, Y, Z) mm
-    feed: float  # mm/min along the path
+    start: tuple[float, ...]  # (X, Y, Z[, A, B]) mm and degrees
+    end: tuple[float, ...]  # (X, Y, Z[, A, B]) mm and degrees
+    feed: float  # mm/min along the path (degrees/min for a move of A/B alone)
     rapid: bool
 
     @property
     def length(self) -> float:
-        return math.dist(self.start, self.end)
+        return travel(self.start, self.end)
 
     @property
     def duration(self) -> float:
@@ -128,7 +150,8 @@ class Arc:
         cx, cy = self.center
         angle = math.atan2(self.start[1] - cy, self.start[0] - cx) + self.sweep * fraction
         z = self.start[2] + (self.end[2] - self.start[2]) * fraction
-        return (cx + self.radius * math.cos(angle), cy + self.radius * math.sin(angle), z)
+        return (cx + self.radius * math.cos(angle), cy + self.radius * math.sin(angle), z,
+                *self.start[3:])
 
 
 ARC_RADIUS_TOLERANCE_MM = 0.002
@@ -176,7 +199,14 @@ class ToolChange:
     tool: int  # 0 = no tool
 
 
-Step = Move | Probe | Arc | Dwell | ToolChange
+@dataclass(frozen=True)
+class SetWorkOffset:
+    """G10 L2 P1: the G54 work offset (machine position of the work zero) changes."""
+    line: int
+    offset: tuple[float, ...]  # one value per axis of the position, machine mm / degrees
+
+
+Step = Move | Probe | Arc | Dwell | ToolChange | SetWorkOffset
 
 
 @dataclass(frozen=True)
@@ -256,10 +286,16 @@ def compile_program(
     modal_log: dict[int, ModalState] | None = None,
     first_line: int = 1,
     initial_state: ModalState | None = None,
+    work_offset: tuple[float, ...] | None = None,
 ) -> list[Step]:
     """Turn program lines into motion steps, starting from start_position (mm).
 
-    limits gives each axis in AXES its (min, max) travel in mm.
+    start_position has X, Y, Z, or X, Y, Z, A, B (mm, degrees). limits gives each of
+    these axes its (min, max) travel; None for a rotary axis the machine does not have.
+    Both are in work coordinates (G54).
+
+    work_offset is the G54 offset (machine position of the work zero, one value per
+    axis) for G10 L2 P1; None: G10 is an error.
 
     rapid_feed is the G0 speed and default_feed the G1 feed used until the program
     sets F (both mm/min). With no default_feed, a G1 move before any F is an error.
@@ -296,6 +332,9 @@ def compile_program(
         coolant = initial_state.coolant
         loaded_tool = selected_tool = initial_state.tool
     steps: list[Step] = []
+    axes = ALL_AXES[:len(position)]
+    limits = tuple(limits)
+    offset = tuple(work_offset) if work_offset is not None else None
 
     for line, text in enumerate(lines, start=1):
         if line < first_line:
@@ -314,8 +353,10 @@ def compile_program(
                 if value != int(value):
                     raise NcError(line, f"M{value:g} is not a valid M code.")
                 m_codes.append(int(value))
-            elif letter in OTHER_AXES:
-                raise NcError(line, f"axis {letter} is not available on this X/Y/Z machine.")
+            elif letter in OTHER_AXES or (letter in ROTARY_AXES and (
+                    letter not in axes or limits[axes.index(letter)] is None)):
+                raise NcError(line, f"axis {letter} is not available on this machine "
+                                    "(the CAD model has no such joint).")
             elif letter == "T":
                 if value < 0 or value != int(value):
                     raise NcError(line, f"T{value:g} is not a valid tool number.")
@@ -329,7 +370,7 @@ def compile_program(
                 spindle_rpm = value
             elif letter in IGNORED_WORDS:
                 continue
-            elif letter in AXES or letter in ("F", "P", "I", "J"):
+            elif letter in axes or letter in ("F", "P", "I", "J", "L"):
                 if letter in values:
                     raise NcError(line, f"{letter} appears twice in one block.")
                 values[letter] = value
@@ -340,6 +381,7 @@ def compile_program(
         block_motion: int | None = None
         probe: bool | None = None  # G38.2 (True: must touch) / G38.3 (False)
         dwell = False
+        set_offset = False
         distance: bool | None = None
         units: float | None = None
         for code in g_codes:
@@ -353,6 +395,8 @@ def compile_program(
                 probe = code == 38.2
             elif code == 4.0:
                 dwell = True
+            elif code == 10.0:
+                set_offset = True
             elif code in (90.0, 91.0):
                 if distance is not None:
                     raise NcError(line, "G90 and G91 in one block.")
@@ -397,10 +441,32 @@ def compile_program(
                 position = target
             steps.append(ToolChange(line, selected_tool))
             loaded_tool = selected_tool
+        if set_offset:
+            if block_motion is not None or probe is not None or dwell:
+                raise NcError(line, "G10 cannot share a block with a motion code or G4.")
+            if values.get("L") != 2 or values.get("P") != 1:
+                raise NcError(line, "only G10 L2 P1 (set the G54 work offset) is supported.")
+            if offset is None:
+                raise NcError(line, "G10 is not available here.")
+            if "F" in values or "I" in values or "J" in values:
+                raise NcError(line, "G10 L2 P1 takes only axis words.")
+            new_offset = list(offset)
+            for index, axis in enumerate(axes):
+                if axis in values:
+                    new_offset[index] = values[axis] * (scale if index < 3 else 1.0)
+            # The machine stays where it is; its work coordinates and travel shift.
+            position = tuple(p + o - n for p, o, n in zip(position, offset, new_offset))
+            limits = tuple(None if lim is None else (lim[0] + o - n, lim[1] + o - n)
+                           for lim, o, n in zip(limits, offset, new_offset))
+            offset = tuple(new_offset)
+            steps.append(SetWorkOffset(line, offset))
+            values = {}
+        elif "L" in values:
+            raise NcError(line, "L is only used with G10.")
         if dwell:
             if "P" not in values or values["P"] < 0:
                 raise NcError(line, "G4 needs a dwell time P in seconds (P >= 0).")
-            if any(axis in values for axis in AXES):
+            if any(axis in values for axis in axes):
                 raise NcError(line, "G4 cannot be combined with an axis move.")
             steps.append(Dwell(line, values["P"]))
         elif "P" in values and (block_motion if block_motion is not None else motion) not in (2, 3):
@@ -410,7 +476,8 @@ def compile_program(
         if block_motion is not None:
             motion = block_motion
 
-        moved_axes = [axis for axis in AXES if axis in values]
+        moved_axes = [axis for axis in axes if axis in values]
+        rotary_words = [axis for axis in moved_axes if axis in ROTARY_AXES]
         has_center = "I" in values or "J" in values
         if probe is not None:
             name = "G38.2" if probe else "G38.3"
@@ -418,6 +485,8 @@ def compile_program(
                 raise NcError(line, f"{name} needs a target X, Y and/or Z.")
             if has_center or dwell:
                 raise NcError(line, f"{name} cannot be combined with I/J or G4.")
+            if rotary_words:
+                raise NcError(line, f"{name} cannot move the rotary axes {'/'.join(rotary_words)}.")
             if "F" not in values and feed is None:
                 raise NcError(line, f"{name} needs a feed rate F.")
         if motion in (2, 3) and block_motion in (2, 3) and not moved_axes:
@@ -431,18 +500,22 @@ def compile_program(
                     line,
                     f"{'/'.join(moved_axes)} move without a motion mode (G0, G1, G2 or G3).",
                 )
+            if motion in (2, 3) and probe is None and rotary_words:
+                raise NcError(line, f"G{motion} arcs cannot move the rotary axes "
+                                    f"{'/'.join(rotary_words)}.")
             coordinates = list(position)
-            for index, axis in enumerate(AXES):
+            for index, axis in enumerate(axes):
                 if axis not in values:
                     continue
-                value = values[axis] * scale
+                value = values[axis] * (scale if index < 3 else 1.0)  # A/B: always degrees
                 coordinates[index] = value if absolute else position[index] + value
                 low, high = limits[index]
-                if not low <= coordinates[index] <= high:
+                if not low - 1e-9 <= coordinates[index] <= high + 1e-9:
+                    unit = "mm" if index < 3 else "deg"
                     raise NcError(
                         line,
-                        f"{axis}{coordinates[index]:+.3f} mm is outside the travel "
-                        f"{low:+g} to {high:+g} mm.",
+                        f"{axis}{coordinates[index]:+.3f} {unit} is outside the travel "
+                        f"{low:+g} to {high:+g} {unit}.",
                     )
             target = tuple(coordinates)
             if block in (1, 2, 3) and feed is None:
@@ -484,7 +557,7 @@ def compile_program(
                     feed,
                 )
                 for point in arc_extremes(arc):
-                    for index, axis in enumerate(AXES):
+                    for index, axis in enumerate(AXES):  # A/B do not move in an arc
                         low, high = limits[index]
                         if not low - 1e-9 <= point[index] <= high + 1e-9:
                             raise NcError(
