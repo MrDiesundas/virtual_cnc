@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+import tkinter.font as tkfont
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -421,12 +422,54 @@ LAMP_ON = "#3ddc54"
 LAMP_OFF = "#26363a"
 PREVIEW_DELAY_MS = 400
 MDI_HISTORY = 20
+# Fixed window sizes in Tk pixels. On a 1920 x 1080 screen at 125 % Tk works in
+# 1536 x 864, so 1 Tk pixel is 1.25 screen pixels: the side panel is 750 x 980 on screen.
+SIDE_PANEL_WIDTH = 600
+SIDE_PANEL_HEIGHT = 784
+LANDSCAPE_WIDTH = 1024
+LANDSCAPE_HEIGHT = 768
+SIDE_FONT_SCALE = 0.85  # fonts in the side panel, relative to the landscape screen
+SHORT_PAGE_NAMES = {"F1": "SETUP", "F2": "PROGRAM", "F3": "JOG", "F4": "TOOLS",
+                    "F5": "CONV.", "F6": "FILES"}
+
+
+# Named fonts shared by all widgets: the side panel scales them all at once.
+_named_fonts: dict[tuple[str, int, str], tkfont.Font] = {}
+_fonts_root: Any = None
+_font_scale = 1.0
+
+
+def _scaled(size: int) -> int:
+    return size if _font_scale == 1.0 else max(6, round(size * _font_scale))
+
+
+def F(family: str, size: int, weight: str = "normal") -> tkfont.Font:
+    """The named font for (family, size, weight) at the current scale."""
+    global _fonts_root
+    root = tk._default_root  # type: ignore[attr-defined]
+    if root is not _fonts_root:  # a new Tk root: fonts of the old one are gone
+        _named_fonts.clear()
+        _fonts_root = root
+    key = (family, size, weight)
+    font = _named_fonts.get(key)
+    if font is None:
+        font = tkfont.Font(family=family, size=_scaled(size), weight=weight)
+        _named_fonts[key] = font
+    return font
+
+
+def set_font_scale(scale: float) -> None:
+    """Scale every named font (1.0 = the sizes written in the code)."""
+    global _font_scale
+    _font_scale = scale
+    for (_family, size, _weight), font in _named_fonts.items():
+        font.configure(size=_scaled(size))
 
 
 def flat_button(parent: tk.Misc, text: str, command: Callable[[], Any] | None = None,
-                bg: str = BTN, fg: str = WHITE, font: tuple = (FONT, 9), **options: Any) -> tk.Button:
+                bg: str = BTN, fg: str = WHITE, font: Any = None, **options: Any) -> tk.Button:
     return tk.Button(
-        parent, text=text, command=command, bg=bg, fg=fg, font=font,
+        parent, text=text, command=command, bg=bg, fg=fg, font=font or F(FONT, 9),
         activebackground=BTN_ACTIVE, activeforeground=WHITE, disabledforeground="#4f6467",
         relief=tk.FLAT, bd=0, highlightthickness=1, highlightbackground=EDGE,
         highlightcolor=CYAN, cursor="hand2", **options,
@@ -439,7 +482,7 @@ def panel(parent: tk.Misc, **options: Any) -> tk.Frame:
 
 def label(parent: tk.Misc, text: str = "", fg: str = WHITE, size: int = 10,
           weight: str = "normal", bg: str = PANEL, **options: Any) -> tk.Label:
-    return tk.Label(parent, text=text, fg=fg, bg=bg, font=(FONT, size, weight), **options)
+    return tk.Label(parent, text=text, fg=fg, bg=bg, font=F(FONT, size, weight), **options)
 
 
 def path_points(steps: list[Step]) -> list[tuple[list[tuple[float, float]], bool]]:
@@ -471,7 +514,7 @@ class CncControlApp:
         self.root = root
         self.root.title(f"{APP_TITLE} ({RELEASE_DATE})")
         self.root.configure(bg=BG)
-        self.root.minsize(700, 600)
+        self.root.resizable(False, False)  # fixed size, see apply_orientation
 
         settings_error: str | None = None
         try:
@@ -527,7 +570,7 @@ class CncControlApp:
         self.probe_window: tk.Toplevel | None = None
         self.probe_result = tk.StringVar(value="No probe result yet.")
         self.probe_search = tk.DoubleVar(value=20.0)  # mm, how far a cycle looks for the surface
-        self.probe_width = tk.DoubleVar(value=40.0)  # mm, boss size estimate (centre cycle)
+        self.probe_width = tk.DoubleVar(value=100.0)  # mm, boss size estimate (centre cycle)
         self.probe_depth = tk.DoubleVar(value=5.0)  # mm below the top for edge touches
         self.run_program: tuple[list[str], dict[int, ModalState]] | None = None
         self.program_touches: list[ProbeTouch] = []  # G38 touches of the current run
@@ -560,7 +603,6 @@ class CncControlApp:
         self._build_tools_page(self.pages["F4"])
         self._build_conversational_page(self.pages["F5"])
         self._build_files_page(self.pages["F6"])
-        self._build_keyboard()
         self.orientation = self.settings.orientation
 
         for index, (key, _) in enumerate(PAGES, start=1):
@@ -590,7 +632,8 @@ class CncControlApp:
         title = tk.Frame(bar, bg="#071012")
         title.pack(side=tk.LEFT, padx=8, pady=3)
         label(title, "VIRTUAL CNC", ORANGE, 10, "bold", bg="#071012").pack(side=tk.LEFT)
-        label(title, " - SolidCraft", WHITE, 10, bg="#071012").pack(side=tk.LEFT)
+        self.top_subtitle = label(title, " - SolidCraft", WHITE, 10, bg="#071012")
+        self.top_subtitle.pack(side=tk.LEFT)
         self.top_offset = label(bar, "Work Offset: G54", CYAN, 10, "bold", bg="#071012")
         self.top_link = label(bar, "SolidCraft: OFFLINE", CYAN, 10, "bold", bg="#071012")
         self.top_single = label(bar, "Single Block: Off", "#3ddc54", 10, "bold", bg="#071012")
@@ -599,6 +642,7 @@ class CncControlApp:
         self.top_clock.pack(side=tk.RIGHT, padx=10)
         for widget in (self.top_jobs, self.top_single, self.top_link, self.top_offset):
             widget.pack(side=tk.RIGHT, padx=10)
+        self.top_labels = (self.top_clock, self.top_jobs, self.top_single, self.top_link, self.top_offset)
 
     def _build_tabs(self) -> None:
         bar = tk.Frame(self.root, bg=BG)
@@ -607,7 +651,7 @@ class CncControlApp:
         for column, (key, name) in enumerate(PAGES):
             bar.columnconfigure(column, weight=1, uniform="tabs")
             button = flat_button(bar, f"{key}\n{name}", lambda k=key: self.show_page(k),
-                                 font=(FONT, 9, "bold"), height=2)
+                                 font=F(FONT, 9, "bold"), height=2)
             button.grid(row=0, column=column, sticky="ew", padx=4)
             self.tab_buttons[key] = button
 
@@ -630,7 +674,8 @@ class CncControlApp:
         left = panel(page)
         left.columnconfigure(0, weight=1)
         left.rowconfigure(0, weight=1)
-        self.view = tk.Canvas(left, bg=VIEW_BG, highlightthickness=0)
+        # Small requested size: the view takes whatever room the layout leaves.
+        self.view = tk.Canvas(left, bg=VIEW_BG, highlightthickness=0, width=200, height=110)
         self.view.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
         self.view.bind("<Configure>", lambda _e: self._draw_view())
         self.chips = tk.Frame(left, bg=PANEL)
@@ -640,14 +685,14 @@ class CncControlApp:
         top = tk.Frame(page, bg=BG)
         status_col = tk.Frame(top, bg=BG)
         status_col.grid(row=0, column=0, sticky="ns", padx=(0, 6))
-        self.state_button = tk.Label(status_col, bg=BEIGE, fg="#111", font=(FONT, 9, "bold"),
+        self.state_button = tk.Label(status_col, bg=BEIGE, fg="#111", font=F(FONT, 9, "bold"),
                                      width=15, height=2, justify=tk.CENTER)
         self.state_button.pack(fill=tk.X, pady=(0, 4))
-        self.link_button = tk.Label(status_col, bg=BEIGE, fg="#111", font=(FONT, 9, "bold"),
+        self.link_button = tk.Label(status_col, bg=BEIGE, fg="#111", font=F(FONT, 9, "bold"),
                                     width=15, height=2, justify=tk.CENTER)
         self.link_button.pack(fill=tk.X, pady=(0, 4))
         self.estop_button = tk.Button(status_col, text="E-STOP", bg=BEIGE, fg="#111",
-                                      activebackground=RED, font=(FONT, 9, "bold"), relief=tk.FLAT,
+                                      activebackground=RED, font=F(FONT, 9, "bold"), relief=tk.FLAT,
                                       height=2, command=self.stop_program, cursor="hand2")
         self.estop_button.pack(fill=tk.X)
         dro = tk.Frame(top, bg=BG)
@@ -655,6 +700,7 @@ class CncControlApp:
         top.columnconfigure(1, weight=1)
         self.dro_values: list[tk.Label] = []
         self.zero_buttons: list[tk.Canvas] = []
+        self.zero_items: list[tuple[tk.Canvas, int, int]] = []
         for index, axis in enumerate(AXES):
             row = panel(dro)
             row.pack(fill=tk.X, pady=(0, 4))
@@ -662,8 +708,9 @@ class CncControlApp:
             # Drawn as on the MASSO: large axis letter, small "ZERO" in the corner.
             zero = tk.Canvas(row, width=50, height=40, bg="#102326", highlightthickness=1,
                              highlightbackground=EDGE, cursor="hand2")
-            zero.create_text(4, 21, text=axis, anchor="w", fill=CYAN, font=(FONT, 20, "bold"))
-            zero.create_text(48, 37, text="ZERO", anchor="se", fill=WHITE, font=(FONT, 6))
+            letter = zero.create_text(4, 21, text=axis, anchor="w", fill=CYAN, font=F(FONT, 20, "bold"))
+            corner = zero.create_text(48, 37, text="ZERO", anchor="se", fill=WHITE, font=F(FONT, 6))
+            self.zero_items.append((zero, letter, corner))
             zero.pack(side=tk.LEFT, padx=(4, 2), pady=3)
             zero.bind("<Button-1>", lambda _e, i=index: self.zero_axis(i))
             self.zero_buttons.append(zero)
@@ -714,17 +761,17 @@ class CncControlApp:
         # Gcode / Overrides tabs
         tabs = tk.Frame(page, bg=BG)
         self.gcode_tab = tk.Button(tabs, text="Gcode", bg=CYAN, fg="#0a2a2d", relief=tk.FLAT,
-                                   font=(FONT, 9), command=lambda: self._show_run_tab("gcode"))
+                                   font=F(FONT, 9), command=lambda: self._show_run_tab("gcode"))
         self.gcode_tab.pack(side=tk.LEFT, padx=(0, 2))
         self.override_tab = tk.Button(tabs, text="Overrides", bg=CYAN, fg="#0a2a2d", relief=tk.FLAT,
-                                      font=(FONT, 9), command=lambda: self._show_run_tab("overrides"))
+                                      font=F(FONT, 9), command=lambda: self._show_run_tab("overrides"))
         self.override_tab.pack(side=tk.LEFT)
         for button in (self.gcode_tab, self.override_tab):
             button.configure(width=14, activebackground="#7ff0f8")
         body = panel(page)
         body.columnconfigure(0, weight=1)
         body.rowconfigure(0, weight=1)
-        self.gcode_view = tk.Text(body, height=10, width=30, bg="#050a0b", fg=WHITE, font=(MONO, 9),
+        self.gcode_view = tk.Text(body, height=10, width=30, bg="#050a0b", fg=WHITE, font=F(MONO, 9),
                                   relief=tk.FLAT, wrap=tk.NONE, insertbackground=WHITE,
                                   state=tk.DISABLED, cursor="arrow")
         self.gcode_view.grid(row=0, column=0, sticky="nsew")
@@ -736,14 +783,14 @@ class CncControlApp:
         tk.Scale(self.override_frame, from_=20, to=150, resolution=5, orient=tk.HORIZONTAL,
                  variable=self.override_value, command=self._on_override, bg=PANEL, fg=WHITE,
                  troughcolor="#050a0b", highlightthickness=0, activebackground=CYAN,
-                 font=(FONT, 9), length=300).pack(fill=tk.X, padx=10)
+                 font=F(FONT, 9), length=300).pack(fill=tk.X, padx=10)
         flat_button(self.override_frame, "Reset (100%)", self._reset_override,
                     width=14).pack(anchor="w", padx=10, pady=6)
         label(self.override_frame, "G01/G02/G03 feeds only; rapids run at the G00 rate.",
               MUTED, 9).pack(anchor="w", padx=10)
         self.mdi_frame = tk.Frame(body, bg=PANEL)
         self.mdi_entry = tk.Entry(self.mdi_frame, bg="#050a0b", fg=WHITE, insertbackground=WHITE,
-                                  font=(MONO, 11), relief=tk.FLAT)
+                                  font=F(MONO, 11), relief=tk.FLAT)
         self.mdi_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 4), pady=4)
         self.mdi_entry.bind("<Return>", lambda _e: self.run_mdi())
         self.mdi_entry.bind("<Up>", lambda _e: self._mdi_recall(-1))
@@ -784,8 +831,12 @@ class CncControlApp:
                      **options: Any) -> tuple[tk.Button, tk.Frame]:
         """A button with a small status lamp in its lower right corner."""
         button = flat_button(parent, text, command, **options)
-        lamp = tk.Frame(button, width=8, height=8, bg=LAMP_OFF)
-        lamp.place(relx=1, rely=1, x=-4, y=-4, anchor="se")
+        # A sibling stacked over the button, not a child: on Windows a button repaints
+        # its whole area on hover and click and would paint over a child lamp.
+        lamp = tk.Frame(parent, width=8, height=8, bg=LAMP_OFF)
+        lamp.place(in_=button, relx=1, rely=1, x=-4, y=-4, anchor="se")
+        lamp.lift(button)
+        lamp.bind("<Button-1>", lambda _e: button.invoke())
         return button, lamp
 
     def _build_jog_panel(self, page: tk.Frame) -> tk.Frame:
@@ -798,9 +849,9 @@ class CncControlApp:
         self.mode_buttons: dict[str, tuple[tk.Button, tk.Frame]] = {}
         for column, (mode, text) in enumerate((("step", "STEP MODE"), ("continuous", "CONTINUOUS MODE"))):
             button, lamp = self._lamp_button(modes, text, lambda m=mode: self._set_jog_mode(m),
-                                             font=(FONT, 9, "bold"), height=1)
-            button.configure(pady=5)
-            button.grid(row=0, column=column, sticky="ew", padx=6)
+                                             font=F(FONT, 8, "bold"), height=1)
+            button.configure(pady=5, anchor="w", padx=8)
+            button.grid(row=0, column=column, sticky="ew", padx=4)
             self.mode_buttons[mode] = (button, lamp)
         sizes = tk.Frame(jog, bg=PANEL)
         sizes.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 6))
@@ -830,7 +881,7 @@ class CncControlApp:
             ("Z+", 2, 1, 0, 4), ("Z-", 2, -1, 2, 4),
         )
         for text, axis, direction, row, column in layout:
-            button = flat_button(pad, text, None, font=(FONT, 10), width=4, height=1)
+            button = flat_button(pad, text, None, font=F(FONT, 10), width=4, height=1)
             button.configure(pady=6)
             button.grid(row=row, column=column, padx=4, pady=3)
             button.bind("<ButtonPress-1>", lambda _e, a=axis, d=direction: self._jog_pressed(a, d))
@@ -851,13 +902,13 @@ class CncControlApp:
         actions.grid(row=4, column=0, sticky="ew", padx=8, pady=(0, 8))
         actions.columnconfigure((0, 1), weight=1, uniform="actions")
         self.home_button = flat_button(actions, "HOME (hold 3 s)", None,
-                                       font=(FONT, 9, "bold"), height=1)
+                                       font=F(FONT, 9, "bold"), height=1)
         self.home_button.configure(pady=5)
         self.home_button.grid(row=0, column=0, sticky="ew", padx=6)
         self.home_button.bind("<ButtonPress-1>", lambda _e: self._home_pressed())
         self.home_button.bind("<ButtonRelease-1>", lambda _e: self._home_released())
         self.origin_button = flat_button(actions, "Go to Work Origin", self.go_to_work_origin,
-                                         font=(FONT, 9, "bold"), height=1)
+                                         font=F(FONT, 9, "bold"), height=1)
         self.origin_button.configure(pady=5)
         self.origin_button.grid(row=0, column=1, sticky="ew", padx=6)
         self._set_jog_mode(self.jog_mode)
@@ -866,8 +917,11 @@ class CncControlApp:
         return jog
 
     def _layout_run_page(self) -> None:
-        """Place the F2/F3 blocks like the MASSO G3 landscape or portrait screen; F2
-        shows the program panel (G code, buttons), F3 the jog panel."""
+        """Place the F2/F3 blocks like the MASSO G3 screen: status and DRO at the top,
+        the toolpath view left below, and on the right spindle / machine, the note and
+        the program panel (F2: G code, buttons) or the jog panel (F3). The side panel
+        is too narrow for DRO and feed side by side, so the DRO takes the full width
+        and the feed box heads the right column."""
         page = self.pages["F2"]
         blocks = self.run_blocks
         for block in blocks.values():
@@ -878,92 +932,37 @@ class CncControlApp:
             page.columnconfigure(index, weight=0, uniform="")
         lower = ("tabs", "body", "buttons") if self.run_mode == "program" else ("jog",)
         stretch = "body" if self.run_mode == "program" else "jog"
-        if self.orientation == "portrait":
-            # DRO across the top, toolpath left, spindle / G code / buttons right.
-            page.columnconfigure(0, weight=3, uniform="run")
-            page.columnconfigure(1, weight=2, uniform="run")
-            blocks["top"].grid(row=0, column=0, sticky="nsew", padx=(0, 8), pady=(0, 6))
-            blocks["feed"].grid(row=0, column=1, sticky="nsew", pady=(0, 6))
-            rows = ("boxes", "note") + lower
-            first = 1
+        space = 4 if self.orientation == "side" else 6
+        if self.orientation == "side":
+            page.columnconfigure(0, weight=1, uniform="run")
+            page.columnconfigure(1, weight=1, uniform="run")
+            blocks["top"].grid(row=0, column=0, columnspan=2, sticky="nsew", pady=(0, space))
+            rows = ("feed", "boxes", "note") + lower
         else:
-            # Toolpath left, everything else in one column on the right.
             page.columnconfigure(0, weight=1)
-            rows = ("top", "feed", "boxes", "note") + lower
-            first = 0
-        blocks["view"].grid(row=first, column=0, rowspan=len(rows), sticky="nsew", padx=(0, 8))
-        page.rowconfigure(first + rows.index(stretch), weight=1)
-        for row, name in enumerate(rows, start=first):
-            gap = (6, 0) if name == "buttons" else ((0, 0) if name == "tabs" else (0, 6))
+            blocks["top"].grid(row=0, column=0, sticky="nsew", padx=(0, 8), pady=(0, space))
+            blocks["feed"].grid(row=0, column=1, sticky="nsew", pady=(0, space))
+            rows = ("boxes", "note") + lower
+        blocks["view"].grid(row=1, column=0, rowspan=len(rows), sticky="nsew",
+                            padx=(0, space if self.orientation == "side" else 8))
+        page.rowconfigure(1 + rows.index(stretch), weight=1)
+        for row, name in enumerate(rows, start=1):
+            gap = (space, 0) if name == "buttons" else ((0, 0) if name == "tabs" else (0, space))
             blocks[name].grid(row=row, column=1, sticky="nsew", pady=gap)
 
-    def _build_keyboard(self) -> None:
-        """On-screen keyboard of the portrait (touch) screen: types into the editor
-        or the MDI line, whichever had the focus last."""
-        self.keyboard = tk.Frame(self.root, bg=BG)
-        rows = [
-            list("1234567890"),
-            list("QWERTYUIOP"),
-            list("ASDFGHJKL") + ["("],
-            list("ZXCVBNM") + [")", ".", "-"],
-            ["%", ";", "/", "SPACE", "BKSP", "ENTER"],
-        ]
-        for row_index, keys in enumerate(rows):
-            row = tk.Frame(self.keyboard, bg=BG)
-            row.pack(fill=tk.X, pady=2)
-            for key in keys:
-                text = {"BKSP": "\u232b", "ENTER": "\u21b5", "SPACE": ""}.get(key, key)
-                weight = {"SPACE": 4, "ENTER": 2, "BKSP": 2}.get(key, 1)
-                button = tk.Button(row, text=text, bg="#1b2a2d", fg=WHITE, activebackground=TAB_ACTIVE,
-                                   activeforeground=WHITE, relief=tk.FLAT, bd=0, takefocus=0,
-                                   font=(FONT, 13), height=1, cursor="hand2",
-                                   command=lambda k=key: self._press_key(k))
-                button.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=2, ipady=4)
-                button.pack_configure(ipadx=weight * 8)
-        self.key_target: tk.Widget | None = None
-        self.root.bind_all("<FocusIn>", self._remember_key_target, add="+")
-
-    def _remember_key_target(self, event: tk.Event) -> None:
-        if event.widget in (self.editor, self.mdi_entry):
-            self.key_target = event.widget
-
-    def _press_key(self, key: str) -> None:
-        target = self.key_target
-        if target is None or not target.winfo_ismapped():
-            if self.running or self.client is None:
-                return
-            if not self.mdi_frame.winfo_ismapped():
-                self.toggle_mdi()
-            target = self.key_target = self.mdi_entry
-        if str(target.cget("state")) == tk.DISABLED:
-            return
-        target.focus_set()
-        if key == "BKSP":
-            if isinstance(target, tk.Entry):
-                index = target.index(tk.INSERT)
-                if index:
-                    target.delete(index - 1)
-            else:
-                target.delete("insert-1c")
-        elif key == "ENTER":
-            if target is self.mdi_entry:
-                self.run_mdi()
-            else:
-                target.insert(tk.INSERT, "\n")
-        else:
-            target.insert(tk.INSERT, " " if key == "SPACE" else key)
-
     def apply_orientation(self, orientation: str, save: bool = True) -> None:
-        """Switch between the landscape (1024 x 768) and portrait (768 x 1024) screen."""
+        """Switch between the landscape screen (1024 x 768, like the MASSO G3) and the
+        side panel: a narrow window over the full screen height, next to the
+        SolidCraft window. Both open in the top left corner of the screen."""
         self.orientation = orientation
+        self._apply_density(orientation == "side")
         self._layout_run_page()
-        if orientation == "portrait":
-            self.keyboard.grid(row=3, column=0, sticky="ew", padx=8, pady=(0, 8))
-            height = min(1024, self.root.winfo_screenheight() - 80)
-            self.root.geometry(f"768x{height}")
+        self._layout_files_page()
+        self._layout_tools_page()
+        if orientation == "side":
+            self.root.geometry(f"{SIDE_PANEL_WIDTH}x{SIDE_PANEL_HEIGHT}+0+0")
         else:
-            self.keyboard.grid_remove()
-            self.root.geometry("1024x768")
+            self.root.geometry(f"{LANDSCAPE_WIDTH}x{LANDSCAPE_HEIGHT}+0+0")
         if hasattr(self, "spindle_label"):
             self._show_machine_state()
         for name, button in self.orientation_buttons.items():
@@ -977,18 +976,20 @@ class CncControlApp:
                 self.status.set(f"Screen switched; not saved in {SETTINGS_FILE.name}: {exc}")
 
     def _build_setup_page(self, page: tk.Frame) -> None:
+        self.setup_cells: list[tk.Label] = []
+        self.wrapping_labels: list[tk.Label] = []
         box = panel(page)
         box.pack(fill=tk.BOTH, expand=True)
         label(box, "Setup", WHITE, 16, "bold").pack(anchor="w", padx=16, pady=(16, 8))
         self.start_button = flat_button(box, "Start / Connect SolidCraft (Remote Mode)",
-                                        self.start_solidcraft, font=(FONT, 11, "bold"),
+                                        self.start_solidcraft, font=F(FONT, 11, "bold"),
                                         width=40, height=2)
         self.start_button.pack(anchor="w", padx=16, pady=(0, 16))
         screen = tk.Frame(box, bg=PANEL)
         screen.pack(anchor="w", padx=16, pady=(0, 16))
         label(screen, "Screen", CYAN, 10).pack(side=tk.LEFT, padx=(0, 16))
         self.orientation_buttons: dict[str, tk.Button] = {}
-        for name, text in (("landscape", "Landscape 1024 x 768"), ("portrait", "Portrait 768 x 1024")):
+        for name, text in (("side", "Side panel"), ("landscape", "Landscape 1024 x 768")):
             button = flat_button(screen, text, lambda n=name: self.apply_orientation(n), width=22, height=2)
             button.pack(side=tk.LEFT, padx=(0, 8))
             self.orientation_buttons[name] = button
@@ -1007,15 +1008,18 @@ class CncControlApp:
         table = tk.Frame(box, bg=PANEL)
         table.pack(anchor="w", padx=16)
         for index, (name, value) in enumerate(rows):
-            label(table, name, CYAN, 10).grid(row=index, column=0, sticky="w", padx=(0, 16), pady=2)
-            cell = label(table, value, WHITE, 10, anchor="w")
+            label(table, name, CYAN, 10).grid(row=index, column=0, sticky="nw", padx=(0, 16), pady=2)
+            cell = label(table, value, WHITE, 10, anchor="w", justify=tk.LEFT)
             cell.grid(row=index, column=1, sticky="w")
+            self.setup_cells.append(cell)
             if name == "Travel":
                 self.travel_label = cell
         self._show_travel(from_model=False)
-        label(box, "The settings file is read at start. Keys: F1-F6 screens, Ctrl+S Cycle Start "
-                   "(Save while typing in the editor), Esc Feedhold, Ctrl+R Rewind, Ctrl+M MDI.",
-              MUTED, 9, wraplength=900, justify=tk.LEFT).pack(anchor="w", padx=16, pady=16)
+        keys = label(box, "The settings file is read at start. Keys: F1-F6 screens, Ctrl+S Cycle Start "
+                          "(Save while typing in the editor), Esc Feedhold, Ctrl+R Rewind, Ctrl+M MDI.",
+                     MUTED, 9, wraplength=900, justify=tk.LEFT)
+        keys.pack(anchor="w", padx=16, pady=16)
+        self.wrapping_labels.append(keys)
 
     def _build_tools_page(self, page: tk.Frame) -> None:
         box = panel(page)
@@ -1023,15 +1027,17 @@ class CncControlApp:
         box.columnconfigure(0, weight=1)
         box.rowconfigure(2, weight=1)
         label(box, "Tool table", WHITE, 16, "bold").grid(row=0, column=0, sticky="w", padx=16, pady=(16, 2))
-        label(box, "Tools in the CAD model are bodies named T<number>, fixed to the spindle. "
-                   f"Sizes and cutting data come from the files in {TOOLS_DIR.name}\\.",
-              MUTED, 9).grid(row=1, column=0, sticky="w", padx=16, pady=(0, 8))
+        intro = label(box, "Tools in the CAD model are bodies named T<number>, fixed to the spindle. "
+                           f"Sizes and cutting data come from the files in {TOOLS_DIR.name}\\.",
+                      MUTED, 9, justify=tk.LEFT, wraplength=900)
+        intro.grid(row=1, column=0, sticky="w", padx=16, pady=(0, 8))
+        self.wrapping_labels.append(intro)
         style = ttk.Style(self.root)
         style.theme_use("clam")
         style.configure("Cnc.Treeview", background="#050a0b", fieldbackground="#050a0b",
-                        foreground=WHITE, rowheight=24, font=(FONT, 10), borderwidth=0)
+                        foreground=WHITE, rowheight=24, font=F(FONT, 10), borderwidth=0)
         style.configure("Cnc.Treeview.Heading", background="#14292c", foreground=CYAN,
-                        font=(FONT, 9, "bold"), relief="flat")
+                        font=F(FONT, 9, "bold"), relief="flat")
         style.map("Cnc.Treeview", background=[("selected", TAB_ACTIVE)])
         style.configure("Vertical.TScrollbar", background=BTN, troughcolor=PANEL, arrowcolor=WHITE)
         columns = ("tool", "cad", "name", "dia", "length", "free", "teeth", "rpm", "feed", "feedz")
@@ -1054,17 +1060,19 @@ class CncControlApp:
         self.tool_tree.configure(yscrollcommand=scroll.set)
         self.tool_tree.bind("<Double-1>", lambda _e: self.load_selected_tool())
         actions = tk.Frame(box, bg=PANEL)
-        actions.grid(row=3, column=0, sticky="w", padx=16, pady=12)
+        actions.grid(row=3, column=0, sticky="w", padx=16, pady=(12, 6))
         self.load_tool_button = flat_button(actions, "Load selected tool (M6)", self.load_selected_tool,
-                                            font=(FONT, 10, "bold"), width=24, height=2)
+                                            font=F(FONT, 10, "bold"), width=24, height=2)
         self.load_tool_button.pack(side=tk.LEFT)
         self.create_tool_button = flat_button(actions, "Create selected tool in CAD",
                                               self.create_selected_tool,
-                                              font=(FONT, 10, "bold"), width=24, height=2)
+                                              font=F(FONT, 10, "bold"), width=24, height=2)
         self.create_tool_button.pack(side=tk.LEFT, padx=(8, 0))
-        label(actions, "Yellow: tool exists in the CAD model. Highlighted: in the spindle.\n"
-                       "Create: builds holder and cutter from the tool file (Z goes to 0 first).",
-              MUTED, 9, justify=tk.LEFT).pack(side=tk.LEFT, padx=12)
+        legend = label(box, "Yellow: tool exists in the CAD model. Highlighted: in the spindle. "
+                            "Create: builds holder and cutter from the tool file (Z goes to 0 first).",
+                       MUTED, 9, justify=tk.LEFT, wraplength=900)
+        legend.grid(row=4, column=0, sticky="w", padx=16, pady=(0, 12))
+        self.wrapping_labels.append(legend)
 
     def _build_conversational_page(self, page: tk.Frame) -> None:
         box = panel(page)
@@ -1074,16 +1082,14 @@ class CncControlApp:
                    "run single blocks with MDI on F2.", MUTED, 10).pack(anchor="w", padx=16)
 
     def _build_files_page(self, page: tk.Frame) -> None:
-        page.columnconfigure(1, weight=1)
-        page.rowconfigure(0, weight=1)
         left = panel(page)
-        left.grid(row=0, column=0, sticky="ns", padx=(0, 8))
         left.rowconfigure(1, weight=1)
+        left.columnconfigure(0, weight=1)
         label(left, "NC files", CYAN, 11, "bold").grid(row=0, column=0, sticky="w", padx=8, pady=(8, 4))
-        self.file_list = tk.Listbox(left, width=34, bg="#050a0b", fg=WHITE, font=(FONT, 10),
+        self.file_list = tk.Listbox(left, width=34, bg="#050a0b", fg=WHITE, font=F(FONT, 10),
                                     selectbackground=TAB_ACTIVE, relief=tk.FLAT, highlightthickness=0,
                                     activestyle="none")
-        self.file_list.grid(row=1, column=0, sticky="ns", padx=8)
+        self.file_list.grid(row=1, column=0, sticky="nsew", padx=8)
         self.file_list.bind("<Double-1>", lambda _e: self.load_selected_file())
         list_buttons = tk.Frame(left, bg=PANEL)
         list_buttons.grid(row=2, column=0, sticky="ew", padx=8, pady=8)
@@ -1097,7 +1103,7 @@ class CncControlApp:
         self._refresh_file_list()
 
         right = panel(page)
-        right.grid(row=0, column=1, sticky="nsew")
+        self.files_blocks = (left, right)
         right.columnconfigure(1, weight=1)
         right.rowconfigure(1, weight=1)
         bar = tk.Frame(right, bg=PANEL)
@@ -1109,10 +1115,10 @@ class CncControlApp:
         self.save_as_button = flat_button(bar, "Save As...", self.save_nc_file_as, width=10)
         self.save_as_button.pack(side=tk.LEFT, padx=4)
         label(bar, textvariable=self.nc_file_text, fg=CYAN, size=10).pack(side=tk.LEFT, padx=12)
-        self.line_numbers = tk.Text(right, width=4, font=EDITOR_FONT, bg="#0b1618", fg="#5f7a7d",
+        self.line_numbers = tk.Text(right, width=4, font=F(*EDITOR_FONT), bg="#0b1618", fg="#5f7a7d",
                                     relief=tk.FLAT, padx=4, takefocus=False, state=tk.DISABLED)
         self.line_numbers.grid(row=1, column=0, sticky="ns", pady=(0, 8))
-        self.editor = tk.Text(right, font=EDITOR_FONT, wrap=tk.NONE, undo=True, bg="#050a0b",
+        self.editor = tk.Text(right, font=F(*EDITOR_FONT), wrap=tk.NONE, undo=True, bg="#050a0b",
                               fg=WHITE, insertbackground=WHITE, relief=tk.FLAT,
                               selectbackground=TAB_ACTIVE)
         self.editor.grid(row=1, column=1, sticky="nsew", pady=(0, 8))
@@ -1123,6 +1129,65 @@ class CncControlApp:
         self.editor.configure(yscrollcommand=self._on_editor_scrolled)
         self.editor.bind("<<Modified>>", self._on_editor_modified)
         self._update_line_numbers()
+
+    def _apply_density(self, compact: bool) -> None:
+        """Side panel: smaller fonts, one-line tabs, smaller DRO zero fields."""
+        set_font_scale(SIDE_FONT_SCALE if compact else 1.0)
+        for key, name in PAGES:
+            text = f"{key} {SHORT_PAGE_NAMES[key]}" if compact else f"{key}\n{name}"
+            self.tab_buttons[key].configure(text=text, height=1 if compact else 2,
+                                            pady=4 if compact else 1)
+        width, height = (42, 30) if compact else (50, 40)
+        for canvas, letter, corner in self.zero_items:
+            canvas.configure(width=width, height=height)
+            canvas.coords(letter, 4, height // 2 + 1)
+            canvas.coords(corner, width - 2, height - 3)
+        ttk.Style(self.root).configure("Cnc.Treeview", rowheight=20 if compact else 24)
+        for widget in self.top_labels:
+            widget.pack_configure(padx=5 if compact else 10)
+        if compact:
+            self.top_subtitle.pack_forget()
+        elif not self.top_subtitle.winfo_ismapped():
+            self.top_subtitle.pack(side=tk.LEFT)
+        for button in self.machine_buttons.values():
+            button.grid_configure(pady=2 if compact else 4)
+        self.run_blocks["note"].configure(height=2 if compact else 3)
+        self.gcode_view.configure(height=5 if compact else 10)
+
+    def _layout_files_page(self) -> None:
+        """F6: file list left of the editor (landscape) or above it (side panel)."""
+        page = self.pages["F6"]
+        left, right = self.files_blocks
+        for block in (left, right):
+            block.grid_forget()
+        for index in range(2):
+            page.columnconfigure(index, weight=0)
+            page.rowconfigure(index, weight=0)
+        if self.orientation == "side":
+            self.file_list.configure(height=7)
+            page.columnconfigure(0, weight=1)
+            page.rowconfigure(1, weight=1)
+            left.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+            right.grid(row=1, column=0, sticky="nsew")
+        else:
+            self.file_list.configure(height=10)
+            page.columnconfigure(1, weight=1)
+            page.rowconfigure(0, weight=1)
+            left.grid(row=0, column=0, sticky="ns", padx=(0, 8))
+            right.grid(row=0, column=1, sticky="nsew")
+
+    def _layout_tools_page(self) -> None:
+        """F4: all columns (landscape) or the essential ones (side panel)."""
+        if self.orientation == "side":
+            self.tool_tree.configure(displaycolumns=("tool", "cad", "name", "dia", "free"))
+        else:
+            self.tool_tree.configure(displaycolumns="#all")
+        wrap = SIDE_PANEL_WIDTH - 60 if self.orientation == "side" else 900
+        for widget in self.wrapping_labels:
+            widget.configure(wraplength=wrap)
+        cell_wrap = SIDE_PANEL_WIDTH - 200 if self.orientation == "side" else 0
+        for cell in self.setup_cells:
+            cell.configure(wraplength=cell_wrap)
 
     # --- Shared --------------------------------------------------------------
 
@@ -1368,9 +1433,9 @@ class CncControlApp:
         for chip in self.chips.winfo_children():
             chip.destroy()
         codes = modal.g_codes() if modal else ModalState(None, True, False, None, 0, "STOP", False, None).g_codes()
-        per_row = 3 if self.orientation == "portrait" else len(codes)  # portrait: two rows
+        per_row = 3 if self.orientation == "side" else len(codes)  # side panel: narrow view column
         for index, code in enumerate(codes):
-            tk.Label(self.chips, text=code, bg=CYAN, fg="#0a2a2d", font=(FONT, 8),
+            tk.Label(self.chips, text=code, bg=CYAN, fg="#0a2a2d", font=F(FONT, 8),
                      padx=8).grid(row=index // per_row, column=index % per_row,
                                   sticky="ew", padx=(0, 6), pady=(0, 3))
         tool = self.current_tool
@@ -1435,9 +1500,9 @@ class CncControlApp:
         height = self.transform[4]
         view.create_line(30, height - 30, 70, height - 30, fill="#e8403a", width=3, arrow=tk.LAST)
         view.create_line(30, height - 30, 30, height - 70, fill="#3ddc54", width=3, arrow=tk.LAST)
-        view.create_text(78, height - 30, text="X", fill="#e8403a", font=(FONT, 9, "bold"))
-        view.create_text(30, height - 80, text="Y", fill="#3ddc54", font=(FONT, 9, "bold"))
-        view.create_text(12, 12, anchor="nw", fill=MUTED, font=(FONT, 9),
+        view.create_text(78, height - 30, text="X", fill="#e8403a", font=F(FONT, 9, "bold"))
+        view.create_text(30, height - 80, text="Y", fill="#3ddc54", font=F(FONT, 9, "bold"))
+        view.create_text(12, 12, anchor="nw", fill=MUTED, font=F(FONT, 9), width=self.transform[3] - 24,
                          text="2D view  ·  yellow: feed  ·  white dotted: rapid  ·  cyan: travelled")
         self._draw_tool()
 
@@ -1894,7 +1959,7 @@ class CncControlApp:
         )
         for index, (text, kind) in enumerate(cycles):
             button = flat_button(win, text, lambda k=kind: self.start_probe_cycle(k),
-                                 font=(FONT, 10, "bold"), width=26, anchor="w", padx=10)
+                                 font=F(FONT, 10, "bold"), width=26, anchor="w", padx=10)
             button.configure(pady=6)
             button.grid(row=2 + index // 2, column=index % 2, sticky="ew", padx=6, pady=4)
         params = tk.Frame(win, bg=PANEL)
@@ -1905,7 +1970,7 @@ class CncControlApp:
                 ("Edge depth mm", self.probe_depth))):
             label(params, text, MUTED, 9).grid(row=0, column=column * 2, sticky="w", padx=(0, 4))
             tk.Entry(params, textvariable=variable, width=6, bg="#050a0b", fg=WHITE,
-                     insertbackground=WHITE, relief=tk.FLAT, font=(MONO, 10)
+                     insertbackground=WHITE, relief=tk.FLAT, font=F(MONO, 10)
                      ).grid(row=0, column=column * 2 + 1, padx=(0, 14))
         label(win, "", WHITE, 10, textvariable=self.probe_result, justify="left",
               wraplength=520).grid(row=6, column=0, columnspan=2, sticky="w", padx=12, pady=(6, 4))

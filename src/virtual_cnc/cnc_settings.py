@@ -11,7 +11,10 @@ from .app_paths import DATA_DIR
 
 
 SETTINGS_FILE = DATA_DIR / "cnc_settings.ini"
-ORIENTATIONS = ("landscape", "portrait")  # screen layout, like a MASSO G3 (1024 x 768)
+# Screen layout: "side" = narrow panel next to the SolidCraft window (full height),
+# "landscape" = 1024 x 768 like a MASSO G3. "portrait" (the old touch layout) reads as side.
+ORIENTATIONS = ("side", "landscape")
+ORIENTATION_ALIASES = {"portrait": "side"}
 DEFAULT_MODEL = "cnc_cpl.sc"
 # Machine travel (min, max) in mm for X, Y, Z, the slider joint limits in cnc_cpl.sc.
 # The GUI reads the real limits from the model's joints when it connects; these are
@@ -27,7 +30,7 @@ class CncSettings:
     home_x: float = 0.0  # machine coordinates, mm
     home_y: float = 0.0  # machine coordinates, mm
     home_z: float = 0.0  # machine coordinates, mm (Z0 is the top: tool clear of the table)
-    orientation: str = "landscape"  # "landscape" (1024 x 768) or "portrait" (768 x 1024)
+    orientation: str = "side"  # "side" (panel next to SolidCraft) or "landscape" (1024 x 768)
     # G54 work offset: machine position of the work zero (set with Axis Zero on F2/F3), mm
     g54_x: float = 0.0
     g54_y: float = 0.0
@@ -76,8 +79,9 @@ def load_settings(
         if not low <= home <= high:
             raise ValueError(f"[home] {key} in {path.name} must be within {low:g} to {high:g} mm.")
     orientation = parser.get("screen", "orientation", fallback=defaults.orientation).strip().lower()
+    orientation = ORIENTATION_ALIASES.get(orientation, orientation)
     if orientation not in ORIENTATIONS:
-        raise ValueError(f"[screen] orientation in {path.name} must be landscape or portrait.")
+        raise ValueError(f"[screen] orientation in {path.name} must be side or landscape.")
     offset = tuple(number("work_offset", f"g54_{axis}_mm", 0.0) for axis in "xyz")
     model = parser.get("machine", "model", fallback=defaults.model).strip()
     if not model.lower().endswith(".sc"):
@@ -128,7 +132,7 @@ def save_orientation(path: Path, orientation: str) -> None:
     if orientation not in ORIENTATIONS:
         raise ValueError(f"unknown orientation {orientation!r}")
     set_ini_value(path, "screen", "orientation", orientation,
-                  "Screen layout: landscape (1024 x 768) or portrait (768 x 1024).")
+                  "Screen layout: side (panel next to SolidCraft) or landscape (1024 x 768).")
 
 
 def save_work_offset(path: Path, offset: tuple[float, ...]) -> None:

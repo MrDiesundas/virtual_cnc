@@ -58,14 +58,18 @@ class SettingsTests(unittest.TestCase):
 
     def test_orientation(self) -> None:
         path = write_settings("[screen]\norientation = Portrait\n")
-        self.assertEqual(load_settings(path).orientation, "portrait")
+        self.assertEqual(load_settings(path).orientation, "side")  # old portrait = side panel
+        side = write_settings("[screen]\norientation = Side\n")
+        self.assertEqual(load_settings(side).orientation, "side")
         with self.assertRaises(ValueError):
             load_settings(write_settings("[screen]\norientation = upside\n"))
 
     def test_save_orientation_keeps_comments(self) -> None:
         path = write_settings("# keep me\n[home]\nx_mm = 5\n")
-        save_orientation(path, "portrait")
-        self.assertEqual(load_settings(path), CncSettings(home_x=5, orientation="portrait"))
+        save_orientation(path, "side")
+        self.assertEqual(load_settings(path), CncSettings(home_x=5, orientation="side"))
+        with self.assertRaises(ValueError):
+            save_orientation(path, "portrait")
         save_orientation(path, "landscape")
         text = path.read_text(encoding="utf-8")
         self.assertIn("# keep me", text)

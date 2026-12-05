@@ -1,5 +1,5 @@
 # Build a release of the virtual CNC control:
-#   releases\CNC_Control_<version>\      copy of app_virtual_cnc + CNC_Control.exe
+#   releases\CNC_Control_<version>\      copy of app_virtual_cnc + CNC_Control.exe + CHANGELOG.md
 #   releases\CNC_Control_<version>.zip   the same folder zipped (left out with -NoZip)
 # The settings file in the release is packaging\cnc_settings.default.ini, not the
 # one in app_virtual_cnc (that one holds your own G54 and screen settings).
@@ -38,6 +38,7 @@ Get-ChildItem $appFolder -Force | Where-Object { $_.Name -notlike '*.bak' } |
     Copy-Item -Destination $out -Recurse -Force
 Copy-Item (Join-Path $PSScriptRoot 'cnc_settings.default.ini') (Join-Path $out 'cnc_settings.ini') -Force
 Copy-Item (Join-Path $root 'build\dist\CNC_Control.exe') $out -Force
+Copy-Item (Join-Path $root 'CHANGELOG.md') $out -Force
 
 if (-not $NoZip) {
     Write-Host "Zipping $zip..."

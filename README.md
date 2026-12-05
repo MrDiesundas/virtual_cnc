@@ -50,7 +50,9 @@ SolidCraft must be installed at `C:\Program Files\SolidCraft\solidcraft.exe`
 
 1. Raise `__version__` and `RELEASE_DATE` in `src\virtual_cnc\__init__.py`
    (shown in the window title and on the Setup page).
-2. Build:
+2. Add the changes under a new version heading in `CHANGELOG.md` (it is copied into
+   the release).
+3. Build:
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File packaging\build_release.ps1
@@ -94,10 +96,22 @@ screen with the jog panel: Step mode 1/0.5/0.1/0.01 mm or Continuous mode while 
 is held, jog feed 1-100 % of G00, X/Y/Z +/- buttons, HOME held 3 s, probe lamp and
 probing cycles), F4 TOOLS & OFFSETS (tool table from `tools\` and the CAD
 model; load a tool), F5 (not simulated) and F6 LOAD FILE (file list and editor).
-Like the MASSO G3 it has a landscape (1024 x 768) and a portrait (768 x 1024) screen;
-portrait puts the DRO across the top and adds an on-screen keyboard that types into the
-MDI line or the editor. Switch on F1 SETUP (saved as `[screen] orientation` in
-`cnc_settings.ini`).
+Two screen layouts, switched on F1 SETUP (saved as `[screen] orientation` in
+`cnc_settings.ini`):
+- **side** (default): a fixed 600 x 784 px panel (750 x 980 screen pixels at 125 %)
+  in the top left corner of the screen, so the SolidCraft window fits beside it. Made for 1920 x 1080 at 125 %
+  scaling (Tk works in 1536 x 864 there): the DRO over the full width, below it the
+  toolpath view left and feed, spindle / machine, note and the program or jog panel
+  right; fonts at 85 %, short tab names, F4 shows the essential tool columns, F6 the
+  file list above the editor.
+  An old `portrait` value reads as side.
+- **landscape**: a fixed 1024 x 768 px window like the MASSO G3, also in the top left
+  corner.
+
+The window cannot be resized; the sizes are constants at the top of `cnc_control.py`.
+
+Both keep the MASSO arrangement: status buttons and DRO at the top, the toolpath
+view left, the G code (or jog panel) with its buttons right.
 Axis Zero: the X/Y/Z ZERO buttons beside the DRO make the current position the work zero
 (G54); clicking a DRO value sets the work position to a typed value. The DRO shows work
 coordinates, the MACHINE box machine coordinates; programs and MDI run in work
