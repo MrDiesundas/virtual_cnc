@@ -3,6 +3,8 @@
 A MASSO G3 style control screen (Python, Tkinter) that drives the slider joints of
 a SolidCraft machine model: jog, run NC programs, tool change, probing.
 
+![screenshot](docs/virutal_cnc_screenshot.png "Screenshot")
+
 ## Folders
 
 ```
