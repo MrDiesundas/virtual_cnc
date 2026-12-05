@@ -5,3 +5,5 @@ build/
 dist/
 OLD/
 releases/old_versions
+*.log
+*.log.[0-9]

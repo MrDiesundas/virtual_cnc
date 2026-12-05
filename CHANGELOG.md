@@ -4,6 +4,23 @@ Virtual CNC Control: a MASSO G3 style control screen that drives the Optimill BF
 model in SolidCraft. The version and release date are shown in the window title and
 on the F1 SETUP page.
 
+## 1.5.0 (2026-12-05)
+
+### Connection to SolidCraft
+- The link is checked every 2 s and shown in the top bar and on the status button:
+  OFFLINE, STARTING n s (SolidCraft starting), LOADING n s (model loading),
+  ON :port, NO ANSWER n s (SolidCraft busy).
+- After starting SolidCraft the GUI waits until the model has loaded (up to 5 min)
+  instead of failing at once when the control channel answers before the model is
+  open. It waits up to 3 min for the control channel (was 1 min), and a single
+  request may take 10 s (was 3 s). This is for slow PCs.
+- The GUI connects by itself to a SolidCraft that is running or has just started,
+  also after a failed attempt. If SolidCraft is closed or restarted, the GUI
+  notices it and connects again when SolidCraft is back.
+- New log file `cnc_control.log` in the app folder: start, PC and Windows version,
+  screen, every connection step with its time, and errors. Send it when the GUI
+  does not work on a PC.
+
 ## 1.4.0 (2026-12-05)
 
 ### Screen

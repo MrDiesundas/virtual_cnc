@@ -9,8 +9,11 @@ SolidCraft at the programmed feed; T.. M6 shows the tool's body and hides the ot
 from __future__ import annotations
 
 import json
+import logging
+import logging.handlers
 import math
 import os
+import platform
 import queue
 import re
 import subprocess
@@ -59,7 +62,17 @@ APP_TITLE = f"Virtual CNC Control {__version__}"
 
 
 NC_FILETYPES = [("NC programs", "*.nc *.ngc *.tap *.gcode"), ("All files", "*.*")]
-CONNECT_TIMEOUT_S = 60  # SolidCraft can take a while to start on a slow PC
+CONNECT_TIMEOUT_S = 180  # wait for SolidCraft's control channel after starting it (slow PCs)
+MODEL_LOAD_TIMEOUT_S = 300  # then wait until the model has loaded (its joints answer)
+REUSED_MODEL_WAIT_S = 15  # the same for a SolidCraft found running (the link check retries)
+CLIENT_TIMEOUT_S = 10.0  # one control request: a busy SolidCraft on a slow PC takes seconds
+LINK_CHECK_MS = 2000  # how often the link to SolidCraft is checked (top bar)
+LINK_PING_AFTER_S = 2.0  # ask SolidCraft when nothing has answered for this long
+LINK_SLOW_AFTER_S = 5.0  # then show NO ANSWER in the top bar
+AUTO_CONNECT_RETRY_S = 10.0  # look again for a running SolidCraft after a failed attempt
+AUTO_CONNECT_BACKOFF_S = 60.0  # ... and after the same failure twice in a row
+LOG_FILE = DATA_DIR / "cnc_control.log"  # connection steps and errors, for diagnosis
+log = logging.getLogger("virtual_cnc")
 START_SCRIPT = DATA_DIR / "start_solidcraft.bat"
 START_SCRIPT_TIMEOUT_S = 30
 UPDATE_INTERVAL_S = 0.05  # how often the joint position is sent during a move
@@ -535,6 +548,11 @@ class CncControlApp:
         self.drive_depth = 0
         self.model_poll_busy = False
         self.model_poll_started = False
+        self.connecting = False  # a connect attempt is under way (worker thread)
+        self.link_state = ("offline", "")  # (state, detail) in the top bar, see _set_link
+        self.link_check_busy = False
+        self.auto_connect_next = 0.0  # monotonic time of the next look for a running SolidCraft
+        self.auto_connect_error = ""  # last failure of an automatic connect
         self.position: tuple[float, ...] = (0.0,) * len(AXES)  # last position sent, mm
         self.tools: dict[int, str] = {}  # tool number -> body name in SolidCraft
         self.tool_data: dict[int, ToolData] = load_tool_files()
@@ -623,6 +641,7 @@ class CncControlApp:
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self._poll_ui_queue()
         self._tick_clock()
+        self.root.after(LINK_CHECK_MS, self._check_link)
 
     # --- Layout --------------------------------------------------------------
 
@@ -1249,9 +1268,7 @@ class CncControlApp:
             self.state_button.configure(text="JOGGING\nMACHINE MOVING", bg="#7fd88a")
         else:
             self.state_button.configure(text="READY\nMACHINE READY", bg=BEIGE)
-        port = f":{self.client.port}" if self.client else ""
-        self.link_button.configure(text=f"SOLIDCRAFT\n{'ONLINE ' + port if connected else 'OFFLINE'}")
-        self.top_link.configure(text=f"SolidCraft: {'ON ' + port if connected else 'OFFLINE'}")
+        self._show_link()
         self.top_jobs.configure(text=f"Jobs: {self.jobs}")
 
     def _show_run_tab(self, which: str) -> None:
@@ -1348,6 +1365,7 @@ class CncControlApp:
     def _read_model_position(self) -> None:
         position = None
         serial = -1
+        lost = None
         client = self.client
         try:
             if client is not None and self.client_lock.acquire(timeout=0.05):
@@ -1358,12 +1376,18 @@ class CncControlApp:
                                                        self.coordinate_index)
                 finally:
                     self.client_lock.release()
+        except ConnectionError as exc:  # refused or reset: SolidCraft was closed
+            lost = f"{type(exc).__name__}: {exc}"
         except (OSError, RuntimeError, ValueError):
-            position = None  # SolidCraft busy or closed: try again at the next poll
-        self._ui(self._apply_model_position, position, serial)
+            position = None  # SolidCraft busy: try again at the next poll
+        self._ui(self._apply_model_position, position, serial, client, lost)
 
-    def _apply_model_position(self, position: tuple[float, ...] | None, serial: int) -> None:
+    def _apply_model_position(self, position: tuple[float, ...] | None, serial: int,
+                              client: ControlClient | None = None, lost: str | None = None) -> None:
         self.model_poll_busy = False
+        if lost and client is not None and self.client is client and not self.running and not self.jogging:
+            self._lost_connection(lost)
+            return
         if (position is None or self.running or self.jogging or self.drive_depth
                 or serial != self.drive_serial):
             return  # the GUI moved the machine meanwhile: its own position is newer
@@ -1554,46 +1578,45 @@ class CncControlApp:
     # --- SolidCraft ----------------------------------------------------------
 
     def start_solidcraft(self) -> None:
-        if self.client is not None:
+        if self.client is not None or self.connecting:
             return
         if not self.design_file.is_file():
             self.status.set(f"Assembly file not found: {self.design_file}")
             return
-        self.start_button.configure(state=tk.DISABLED)
-        self.status.set("Looking for a running SolidCraft...")
-        threading.Thread(target=self._launch_and_connect, daemon=True).start()
+        self._begin_connect()
 
-    def _launch_and_connect(self) -> None:
+    def _begin_connect(self, found: ControlClient | None = None) -> None:
+        """Connect in a worker thread: to found (a SolidCraft the link check found
+        running), else to any running SolidCraft, else start one."""
+        self.connecting = True
+        self.start_button.configure(state=tk.DISABLED)
+        if found is None:
+            self.status.set("Looking for a running SolidCraft...")
+            log.info("connect: looking for a running SolidCraft")
+        else:
+            self.status.set(f"SolidCraft found on port {found.port}: connecting...")
+            log.info("connect: SolidCraft found on port %s", found.port)
+        threading.Thread(target=self._launch_and_connect, args=(found,), daemon=True).start()
+
+    def _launch_and_connect(self, found: ControlClient | None = None) -> None:
         reused = False
+        started = time.monotonic()
         try:
-            client = find_running_solidcraft()
+            client = found or find_running_solidcraft()
             if client is not None:
                 reused = True
             else:
                 port = find_available_port()
                 self._ui(self.status.set, f"Starting SolidCraft with {START_SCRIPT.name}...")
+                log.info("starting SolidCraft on port %s with %s", port, self.design_file.name)
                 run_start_script(port, model=self.design_file)
                 self._ui(self.status.set,
                          f"SolidCraft started; waiting for its control channel on port {port}...")
                 client = self._wait_for_control_channel(port)
-            coordinate_index: dict[str, int] = {}
-            positions: list[float | None] = []
-            limits: list[tuple[float, float] | None] = []
-            for axis in AXES:
-                joint = AXIS_JOINTS[axis]
-                try:
-                    inspection = client.execute("joint.inspect", {"joint": joint})
-                    coordinate_index[axis] = find_slider_index(inspection, joint)
-                except RuntimeError as exc:
-                    if not reused:
-                        raise
-                    raise RuntimeError(
-                        f"SolidCraft is running on port {client.port}, but its open design has "
-                        f'no usable "{joint}" joint ({exc}). Open {self.design_file.name} there, or '
-                        "close SolidCraft and click again."
-                    ) from exc
-                positions.append(read_joint_position(inspection, joint, coordinate_index[axis]))
-                limits.append(read_joint_limits(inspection, joint, coordinate_index[axis]))
+                log.info("control channel answered after %.1f s", time.monotonic() - started)
+            client.timeout = CLIENT_TIMEOUT_S
+            coordinate_index, positions, limits = self._wait_for_model(client, reused)
+            log.info("model ready after %.1f s", time.monotonic() - started)
             design = client.execute(
                 "document.inspect",
                 {"measure": False, "sketches": False, "timeline": False, "joints": False},
@@ -1603,15 +1626,66 @@ class CncControlApp:
                 0 if tools and not visible_tools else None)
             client.execute("contact.enable_sets", {"enabled": current_tool == PROBE_TOOL})
         except (OSError, RuntimeError, ValueError) as exc:
-            self._ui(self._connection_failed, str(exc))
+            log.warning("connect failed after %.1f s: %s: %s", time.monotonic() - started,
+                        type(exc).__name__, exc)
+            self._ui(self._connection_failed, str(exc) or type(exc).__name__, found is not None)
             return
         self._ui(self._connected, client, coordinate_index, positions, reused, tools, current_tool,
                  limits)
 
+    def _inspect_axes(
+        self, client: ControlClient, reused: bool,
+    ) -> tuple[dict[str, int], list[float | None], list[tuple[float, float] | None]]:
+        """Slider index, position and limits of the x-, y- and z-axis joints."""
+        coordinate_index: dict[str, int] = {}
+        positions: list[float | None] = []
+        limits: list[tuple[float, float] | None] = []
+        for axis in AXES:
+            joint = AXIS_JOINTS[axis]
+            try:
+                inspection = client.execute("joint.inspect", {"joint": joint})
+                coordinate_index[axis] = find_slider_index(inspection, joint)
+            except RuntimeError as exc:
+                if not reused:
+                    raise
+                raise RuntimeError(
+                    f"SolidCraft is running on port {client.port}, but its open design has "
+                    f'no usable "{joint}" joint ({exc}). Open {self.design_file.name} there, or '
+                    "close SolidCraft and click again."
+                ) from exc
+            positions.append(read_joint_position(inspection, joint, coordinate_index[axis]))
+            limits.append(read_joint_limits(inspection, joint, coordinate_index[axis]))
+        return coordinate_index, positions, limits
+
+    def _wait_for_model(
+        self, client: ControlClient, reused: bool,
+    ) -> tuple[dict[str, int], list[float | None], list[tuple[float, float] | None]]:
+        """SolidCraft answers on its control channel before the model has loaded, and a
+        large model takes minutes on a slow PC: ask for the axis joints until they answer."""
+        start = time.monotonic()
+        deadline = start + (REUSED_MODEL_WAIT_S if reused else MODEL_LOAD_TIMEOUT_S)
+        logged = False
+        while True:
+            try:
+                return self._inspect_axes(client, reused)
+            except (OSError, RuntimeError, ValueError) as exc:
+                if time.monotonic() >= deadline:
+                    raise
+                if not logged:
+                    log.info("waiting for the model: %s: %s", type(exc).__name__, exc)
+                    logged = True
+                elapsed = time.monotonic() - start
+                self._ui(self._set_link, "loading", f"{elapsed:.0f} s")
+                self._ui(self.status.set, f"SolidCraft runs on port {client.port}; waiting for "
+                                          f"the model to load ({elapsed:.0f} s)...")
+                time.sleep(1.0)
+
     def _wait_for_control_channel(self, port: int) -> ControlClient:
-        end_time = time.monotonic() + CONNECT_TIMEOUT_S
+        start = time.monotonic()
+        end_time = start + CONNECT_TIMEOUT_S
         last_error: Exception | None = None
         while time.monotonic() < end_time:
+            self._ui(self._set_link, "starting", f"{time.monotonic() - start:.0f} s")
             try:
                 token = read_control_token(port)
                 if not token:
@@ -1623,7 +1697,105 @@ class CncControlApp:
                 last_error = exc
                 time.sleep(0.25)
         detail = f" Last error: {last_error}" if last_error else ""
-        raise RuntimeError(f"Timed out waiting for SolidCraft's control channel.{detail}")
+        raise RuntimeError(f"Timed out after {CONNECT_TIMEOUT_S} s waiting for SolidCraft's "
+                           f"control channel.{detail}")
+
+    # --- Link check ---------------------------------------------------------------
+
+    LINK_TEXT = {"offline": ("OFFLINE", "#e8403a"), "starting": ("STARTING", YELLOW),
+                 "loading": ("LOADING", YELLOW), "online": ("ON", LAMP_ON),
+                 "no_answer": ("NO ANSWER", ORANGE)}
+
+    def _set_link(self, state: str, detail: str = "") -> None:
+        """Show the link to SolidCraft in the top bar and on the status button."""
+        if (state, detail) == self.link_state:
+            return
+        if state != self.link_state[0]:
+            log.info("link: %s -> %s", self.link_state[0], state)
+        self.link_state = (state, detail)
+        self._show_link()
+
+    def _show_link(self) -> None:
+        state, detail = self.link_state
+        text, colour = self.LINK_TEXT[state]
+        if state == "online" and self.client is not None:
+            text = f"ON :{self.client.port}"
+        if detail:
+            text += f" {detail}"
+        self.top_link.configure(text=f"SolidCraft: {text}", fg=colour)
+        self.link_button.configure(text=f"SOLIDCRAFT\n{text}")
+
+    def _check_link(self) -> None:
+        """Every LINK_CHECK_MS (Tk thread). Without a connection: look for a running
+        SolidCraft and connect to it (also after a start that timed out on a slow PC).
+        With one: show how long SolidCraft has not answered, and ask it when it has been
+        quiet (while the GUI drives or reads the joints it answers all the time)."""
+        now = time.monotonic()
+        client = self.client
+        if not self.connecting and not self.link_check_busy:
+            if client is None:
+                if now >= self.auto_connect_next and self.design_file.is_file():
+                    self.link_check_busy = True
+                    threading.Thread(target=self._look_for_solidcraft, daemon=True).start()
+            elif now - client.last_ok > LINK_PING_AFTER_S:
+                self.link_check_busy = True
+                threading.Thread(target=self._ping_solidcraft, args=(client,), daemon=True).start()
+        if client is not None and not self.connecting and not self.running and not self.jogging:
+            try:
+                token = read_control_token(client.port)
+            except RuntimeError:
+                token = ""  # SolidCraft removes its token file when it closes
+            if token != client.token:
+                self._lost_connection("SolidCraft was closed or restarted (its control token changed)")
+                client = None
+        if client is not None and not self.connecting:
+            quiet = now - client.last_ok
+            if quiet > LINK_SLOW_AFTER_S:
+                self._set_link("no_answer", f"{quiet:.0f} s")
+            else:
+                self._set_link("online")
+        self.root.after(LINK_CHECK_MS, self._check_link)
+
+    def _look_for_solidcraft(self) -> None:
+        try:
+            client = find_running_solidcraft()
+        except OSError:
+            client = None
+        self._ui(self._found_solidcraft, client)
+
+    def _found_solidcraft(self, client: ControlClient | None) -> None:
+        self.link_check_busy = False
+        if client is None or self.client is not None or self.connecting:
+            return
+        self.auto_connect_next = time.monotonic() + AUTO_CONNECT_RETRY_S
+        self._begin_connect(client)
+
+    def _ping_solidcraft(self, client: ControlClient) -> None:
+        lost = None
+        if self.client_lock.acquire(timeout=0.1):  # else a move is under way: it answers
+            try:
+                client.call("ui.inspect")
+            except ConnectionError as exc:  # refused or reset: SolidCraft was closed
+                lost = f"{type(exc).__name__}: {exc}"
+            except (OSError, RuntimeError, ValueError):
+                pass  # busy (timeout) or an error reply: the top bar counts the seconds
+            finally:
+                self.client_lock.release()
+        self._ui(self._ping_done, client, lost)
+
+    def _ping_done(self, client: ControlClient, lost: str | None) -> None:
+        self.link_check_busy = False
+        if lost and self.client is client and not self.running and not self.jogging:
+            self._lost_connection(lost)
+
+    def _lost_connection(self, message: str) -> None:
+        log.warning("lost the connection: %s", message)
+        self.client = None
+        self.auto_connect_next = 0.0
+        self._set_link("offline")
+        self.status.set(f"Lost the connection to SolidCraft ({message}). "
+                        "The GUI connects again as soon as SolidCraft answers.")
+        self._update_controls()
 
     def _connected(
         self,
@@ -1636,6 +1808,10 @@ class CncControlApp:
         limits: list[tuple[float, float] | None] | None = None,
     ) -> None:
         self.client = client
+        self.connecting = False
+        self.auto_connect_error = ""
+        log.info("connected on port %s (%s)", client.port, "running SolidCraft" if reused else "started")
+        self._set_link("online")
         if limits and all(limits):
             self.axis_limits = tuple(limits)  # type: ignore[arg-type]
             self._show_travel(from_model=True)
@@ -1693,9 +1869,18 @@ class CncControlApp:
         except (OSError, RuntimeError, ValueError) as exc:
             self._ui(self.status.set, f"Could not move: {exc}")
 
-    def _connection_failed(self, message: str) -> None:
+    def _connection_failed(self, message: str, auto: bool = False) -> None:
+        self.connecting = False
         self.start_button.configure(state=tk.NORMAL)
-        self.status.set(f"Could not connect to SolidCraft: {message}")
+        self._set_link("offline")
+        repeated = auto and message == self.auto_connect_error
+        self.auto_connect_next = time.monotonic() + (
+            AUTO_CONNECT_BACKOFF_S if repeated else AUTO_CONNECT_RETRY_S)
+        if repeated:
+            return  # the same failure as last time: keep the status line for the user
+        self.auto_connect_error = message if auto else ""
+        self.status.set(f"Could not connect to SolidCraft: {message} "
+                        "The GUI keeps looking and connects when SolidCraft answers.")
 
     # --- Tools ---------------------------------------------------------------
 
@@ -2623,10 +2808,62 @@ class CncControlApp:
         self.root.destroy()
 
 
+def setup_log(path: Path = LOG_FILE) -> None:
+    """Log connection steps and errors to cnc_control.log in the app folder (500 kB,
+    one older file kept): the window has no console, so this is what to send when
+    the GUI does not work on another PC."""
+    try:
+        handler = logging.handlers.RotatingFileHandler(path, maxBytes=500_000, backupCount=1,
+                                                       encoding="utf-8")
+    except OSError:
+        return  # read-only folder: run without a log
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+
+
+def system_description() -> str:
+    """Windows version (11 from build 22000; Python names it 10), and the RAM, for the log."""
+    text = platform.platform()
+    release, version = platform.win32_ver()[:2]
+    if release:
+        try:
+            build = int(version.split(".")[2])
+        except (IndexError, ValueError):
+            build = 0
+        name = "11" if release == "10" and build >= 22000 else release
+        text = f"Windows {name} {platform.win32_edition() or ''} build {version}".replace("  ", " ")
+        try:
+            import ctypes
+
+            class MemoryStatus(ctypes.Structure):
+                _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong),
+                            ("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong),
+                            ("page_total", ctypes.c_ulonglong), ("page_free", ctypes.c_ulonglong),
+                            ("virtual_total", ctypes.c_ulonglong), ("virtual_free", ctypes.c_ulonglong),
+                            ("extended", ctypes.c_ulonglong)]
+
+            status = MemoryStatus()
+            status.length = ctypes.sizeof(MemoryStatus)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                text += f", RAM {status.total / 2**30:.1f} GB ({status.free / 2**30:.1f} GB free)"
+        except (AttributeError, OSError):
+            pass
+    return text
+
+
 def main() -> None:
+    setup_log()
+    log.info("start %s (%s) on %s, Python %s", __version__, RELEASE_DATE, system_description(),
+             platform.python_version())
     root = tk.Tk()
+    root.report_callback_exception = lambda kind, value, trace: log.error(
+        "unhandled error", exc_info=(kind, value, trace))
+    log.info("screen %d x %d (Tk units), %.0f dpi", root.winfo_screenwidth(),
+             root.winfo_screenheight(), root.winfo_fpixels("1i"))
     CncControlApp(root)
     root.mainloop()
+    log.info("closed")
 
 
 if __name__ == "__main__":

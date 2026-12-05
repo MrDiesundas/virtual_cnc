@@ -89,6 +89,7 @@ class ControlClient:
         self.port = port
         self.token = token
         self.timeout = timeout
+        self.last_ok = time.monotonic()  # when SolidCraft last answered a request
 
     def call(self, method: str, params: dict[str, Any] | None = None) -> Any:
         request = {
@@ -118,6 +119,7 @@ class ControlClient:
                     response = json.loads(line)
                     if response.get("id") != request["id"]:
                         continue
+                    self.last_ok = time.monotonic()  # an error reply is an answer too
                     if response.get("ok") is not True:
                         raise RuntimeError(str(response.get("error", "SolidCraft control request failed.")))
                     return response.get("result")

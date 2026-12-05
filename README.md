@@ -200,3 +200,16 @@ the centre and up to the starting height (incremental G91 program).
 When no SolidCraft is running, **Start / Connect** runs `start_solidcraft.bat`
 (next to the program) with the control port as its argument. The SolidCraft path
 is set in that batch file, so it can be adapted per PC without rebuilding.
+
+**Link to SolidCraft:** checked every 2 s; the top bar shows OFFLINE, STARTING n s,
+LOADING n s (SolidCraft answers but the model is not loaded yet), ON :port or
+NO ANSWER n s (SolidCraft busy). Without a connection the GUI looks for a running
+SolidCraft and connects to it by itself; when SolidCraft is closed or restarted it
+goes OFFLINE and connects again when SolidCraft is back. Waits are long for slow
+PCs: 3 min for the control channel, 5 min for the model, 10 s per request
+(constants at the top of `cnc_control.py`).
+
+**Log:** `cnc_control.log` in the app folder records the start (version, Windows
+version, screen), each connection step with its time, link changes and errors
+(500 kB, one older file kept as `cnc_control.log.1`). It is not part of a release.
+Ask for it when the GUI does not work on another PC.

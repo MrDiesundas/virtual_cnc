@@ -34,7 +34,7 @@ if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed.' }
 Write-Host "Assembling $out..."
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory -Force $out | Out-Null
-Get-ChildItem $appFolder -Force | Where-Object { $_.Name -notlike '*.bak' } |
+Get-ChildItem $appFolder -Force | Where-Object { $_.Name -notlike '*.bak' -and $_.Name -notlike '*.log*' -and $_.Name -notlike '.~*' -and $_.Name -notlike '*.lock' } |
     Copy-Item -Destination $out -Recurse -Force
 Copy-Item (Join-Path $PSScriptRoot 'cnc_settings.default.ini') (Join-Path $out 'cnc_settings.ini') -Force
 Copy-Item (Join-Path $root 'build\dist\CNC_Control.exe') $out -Force
