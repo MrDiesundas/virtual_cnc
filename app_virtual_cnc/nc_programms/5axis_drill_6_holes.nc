@@ -1,6 +1,6 @@
 %
 (drill_6_holes_5axis.nc - the 6 inclined 9.5 mm holes of work_piece_2, drilled from the top)
-(Model: cad\optimill_f20_5axis_cpl.sc, part on the B table)
+(Model: nc_machines\optimill_bf20\_optimill_bf20_5axis_cpl.sc, part on the B table)
 (Trunnion turned 90 deg on the table, 112.5 mm right of the table centre: A tilts)
 (about the machine Y axis, B turns the part about its own axis.)
 (The 6 holes lie at 60 deg steps around the part axis, 50 deg from vertical, pointing)
@@ -11,7 +11,7 @@
 (Work zero G54 = crossing of the A and B axes, with T95 in the spindle:)
 (  machine X351.696 Y74.068 Z-195.216, set by the G10 line below)
 (  T95 sticks out 60 mm, 30 mm more than T120: for T120 the same zero is Z-225.216)
-(Needs the 5-axis model optimill_f20_5axis_cpl.sc open in SolidCraft.)
+(Needs the 5-axis model _optimill_bf20_5axis_cpl.sc open in SolidCraft.)
 (Machine position at the holes: X248.51 Y74.07, Z-147.4 at the deepest point.)
 (Part top is at most 142.2 mm from the pivot at any A/B: Z150 is clear for turning.)
 G90 G21 G17 G94

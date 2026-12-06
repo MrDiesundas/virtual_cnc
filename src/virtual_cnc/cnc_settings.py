@@ -1,6 +1,6 @@
-"""Load the virtual CNC machine settings: cnc_settings_3axis.ini or cnc_settings_5axis.ini
-in the work folder (the machine chosen on F1 SETUP), and save the app's own choices
-in cnc_control.ini (app_paths.APP_CONFIG)."""
+"""Load the virtual CNC machine settings: nc_machines\\<machine>\\cnc_settings_<config>.ini
+in the work folder (the machine and configuration chosen on F1 SETUP), and save the
+app's own choices in cnc_control.ini (app_paths.APP_CONFIG)."""
 
 from __future__ import annotations
 
@@ -8,14 +8,24 @@ import configparser
 from dataclasses import dataclass
 from pathlib import Path
 
-from .app_paths import DATA_DIR, MACHINE, MACHINES, settings_file_name
+from .app_paths import CONFIG, MACHINE, MACHINES_DIR, is_plain_name, settings_file
 from .ini_file import set_ini_value
 
 
-SETTINGS_FILE = DATA_DIR / settings_file_name(MACHINE)
-# The model of each machine, used when its settings file names none.
-MACHINE_MODELS = {"3axis": "optimill_f20_cpl.sc", "5axis": "optimill_f20_5axis_cpl.sc"}
-MACHINE_NAMES = {"3axis": "3 axis (X Y Z)", "5axis": "5 axis (X Y Z A B)"}
+# nc_machines\<machine>\cnc_settings_<config>.ini of the machine chosen on F1
+SETTINGS_FILE = settings_file(MACHINES_DIR, MACHINE, CONFIG)
+CONFIG_NAMES = {"3axis": "3 axis (X Y Z)", "5axis": "5 axis (X Y Z A B)"}
+
+
+def default_model(machine: str, config: str) -> str:
+    """The model a settings file without [machine] model uses: _<machine>_<config>_cpl.sc
+    next to it."""
+    return f"_{machine}_{config}_cpl.sc"
+
+
+def choice_text(machine: str, config: str) -> str:
+    """F1 button text of a machine configuration."""
+    return f"{machine}\n{CONFIG_NAMES.get(config, config)}"
 # [work_offset] keys of X, Y, Z (mm) and A, B (degrees)
 WORK_OFFSET_KEYS = ("g54_x_mm", "g54_y_mm", "g54_z_mm", "g54_a_deg", "g54_b_deg")
 # Screen layout: "side" = narrow panel next to the SolidCraft window (full height),
@@ -42,7 +52,7 @@ class CncSettings:
     g54_x: float = 0.0
     g54_y: float = 0.0
     g54_z: float = 0.0
-    model: str = DEFAULT_MODEL  # SolidCraft design next to the program ([machine] model)
+    model: str = DEFAULT_MODEL  # SolidCraft design, relative to the settings file ([machine] model)
     g54_a: float = 0.0  # rotary axes A and B, degrees
     g54_b: float = 0.0
 
@@ -109,12 +119,16 @@ def save_orientation(path: Path, orientation: str) -> None:
                   "Screen layout: side (panel next to SolidCraft) or landscape (1024 x 768).")
 
 
-def save_machine(path: Path, machine: str) -> None:
-    """Write [machine] type (3axis / 5axis) into cnc_control.ini."""
-    if machine not in MACHINES:
-        raise ValueError(f"unknown machine {machine!r}")
-    set_ini_value(path, "machine", "type", machine,
-                  "Machine: 3axis or 5axis (its settings: cnc_settings_<type>.ini in the work folder).")
+def save_machine(path: Path, machine: str, config: str) -> None:
+    """Write [machine] name and config into cnc_control.ini (and type, which 1.6.1 and
+    before read)."""
+    if not (is_plain_name(machine) and is_plain_name(config)):
+        raise ValueError(f"unknown machine {machine!r} / {config!r}")
+    set_ini_value(path, "machine", "name", machine,
+                  "Machine: folder in nc_machines of the work folder.")
+    set_ini_value(path, "machine", "config", config,
+                  "Its configuration: settings in nc_machines\\<name>\\cnc_settings_<config>.ini.")
+    set_ini_value(path, "machine", "type", config, "Read by version 1.6.1 and before.")
 
 
 def save_work_offset(path: Path, offset: tuple[float, ...]) -> None:

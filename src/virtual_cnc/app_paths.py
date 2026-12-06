@@ -6,10 +6,10 @@ Two places:
   only what a release brings: the exe, CHANGELOG.md and defaults\\. An update may
   replace it as a whole.
 - the work folder (DATA_DIR), fixed: %USERPROFILE%\\VirtualCNC (C:\\Users\\<name>\\
-  VirtualCNC). The user's files: the settings of both machines
-  (cnc_settings_3axis.ini, cnc_settings_5axis.ini), the models, start_solidcraft.bat,
-  nc_programms, nc_tools, the log, backup\\ and cnc_control.ini (the machine and the
-  screen layout chosen on F1). Visible in Explorer, writable without admin rights,
+  VirtualCNC). The user's files: nc_machines\\<machine>\\ (per machine its models and
+  one settings file per configuration: cnc_settings_3axis.ini, cnc_settings_5axis.ini),
+  start_solidcraft.bat, nc_programms, nc_tools, the log, backup\\ and cnc_control.ini
+  (machine, configuration and screen layout chosen on F1). Visible in Explorer, writable without admin rights,
   per Windows user, not synced by OneDrive. Created and filled with the defaults at
   the first start (cnc_control.main); every later version uses it.
 
@@ -30,6 +30,7 @@ from pathlib import Path
 APP_FOLDER_NAME = "app_virtual_cnc"
 PROGRAMS_FOLDER_NAME = "nc_programms"
 TOOLS_FOLDER_NAME = "nc_tools"
+MACHINES_FOLDER_NAME = "nc_machines"  # one subfolder per machine: models + settings
 DEFAULTS_FOLDER_NAME = "defaults"  # the files a release ships, see user_files.py
 DEV_INSTALL_NAME = "dev_install"  # development: the "unzipped release" in the project
 APP_CONFIG_NAME = "cnc_control.ini"  # in the work folder: machine, screen
@@ -37,8 +38,9 @@ WORK_FOLDER_NAME = "VirtualCNC"  # in %USERPROFILE%
 DEV_WORK_FOLDER_NAME = "VirtualCNC_dev"  # the same for Python starts
 DATA_WORK_FOLDER_NAME = "user"  # with --data: <folder>\user
 DATA_ENV = "VIRTUAL_CNC_DATA"  # app folder chosen with --data (or set directly)
-MACHINES = ("3axis", "5axis")
-DEFAULT_MACHINE = "3axis"
+DEFAULT_MACHINE = "optimill_bf20"  # folder in nc_machines
+DEFAULT_CONFIG = "3axis"  # its settings: cnc_settings_<config>.ini
+SETTINGS_PREFIX, SETTINGS_SUFFIX = "cnc_settings_", ".ini"
 
 
 def app_dir() -> Path:
@@ -78,21 +80,48 @@ def user_profile() -> Path:
     return Path(profile) if profile else Path.home()
 
 
-def settings_file_name(machine: str) -> str:
-    return f"cnc_settings_{machine}.ini"
+def settings_file_name(config: str) -> str:
+    return f"{SETTINGS_PREFIX}{config}{SETTINGS_SUFFIX}"
 
 
-def read_app_config(path: Path) -> tuple[str, str]:
-    """(machine, screen orientation) from cnc_control.ini; orientation "" when not set."""
+def is_plain_name(name: str) -> bool:
+    """A machine folder or configuration name: letters, digits, _ - . (no path)."""
+    return bool(name) and name not in (".", "..") and all(c.isalnum() or c in "_-." for c in name)
+
+
+def settings_file(machines_dir: Path, machine: str, config: str) -> Path:
+    """nc_machines\\<machine>\\cnc_settings_<config>.ini"""
+    return machines_dir / machine / settings_file_name(config)
+
+
+def machine_choices(machines_dir: Path) -> list[tuple[str, str]]:
+    """(machine, config) of every nc_machines\\<machine>\\cnc_settings_<config>.ini."""
+    choices = []
+    if machines_dir.is_dir():
+        for path in machines_dir.glob(f"*/{SETTINGS_PREFIX}*{SETTINGS_SUFFIX}"):
+            config = path.name[len(SETTINGS_PREFIX):-len(SETTINGS_SUFFIX)]
+            if path.is_file() and is_plain_name(config) and is_plain_name(path.parent.name):
+                choices.append((path.parent.name, config))
+    return sorted(choices)
+
+
+def read_app_config(path: Path) -> tuple[str, str, str]:
+    """(machine, config, screen orientation) from cnc_control.ini; orientation "" when
+    not set. [machine] name and config; up to 1.6.1 it had only type (3axis / 5axis),
+    which is now the configuration of the default machine."""
     parser = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))
     try:
         with path.open(encoding="utf-8-sig") as file:
             parser.read_file(file)
     except (OSError, configparser.Error):
-        return DEFAULT_MACHINE, ""
-    machine = parser.get("machine", "type", fallback=DEFAULT_MACHINE).strip().lower()
+        return DEFAULT_MACHINE, DEFAULT_CONFIG, ""
+    machine = parser.get("machine", "name", fallback=DEFAULT_MACHINE).strip()
+    config = parser.get("machine", "config", fallback="").strip().lower()
+    if not config:
+        config = parser.get("machine", "type", fallback=DEFAULT_CONFIG).strip().lower()
     orientation = parser.get("screen", "orientation", fallback="").strip().lower()
-    return machine if machine in MACHINES else DEFAULT_MACHINE, orientation
+    return (machine if is_plain_name(machine) else DEFAULT_MACHINE,
+            config if is_plain_name(config) else DEFAULT_CONFIG, orientation)
 
 
 def use_data_from_command_line(argv: list[str]) -> None:
@@ -110,7 +139,7 @@ def use_data_from_command_line(argv: list[str]) -> None:
 
 def _set_folders() -> None:
     global HOME_DIR, APP_CONFIG, DATA_DIR, DEFAULTS_DIR, PROGRAMS_DIR, TOOLS_DIR
-    global MACHINE, SCREEN_ORIENTATION, DEV_SOURCE_DIR
+    global MACHINES_DIR, MACHINE, CONFIG, SCREEN_ORIENTATION, DEV_SOURCE_DIR
     chosen = os.environ.get(DATA_ENV)
     project = None if chosen or getattr(sys, "frozen", False) else dev_project(APP_DIR)
     DEV_SOURCE_DIR = project / APP_FOLDER_NAME if project else None
@@ -124,10 +153,11 @@ def _set_folders() -> None:
         HOME_DIR = data_dir(APP_DIR)
         DATA_DIR = user_profile() / WORK_FOLDER_NAME
     APP_CONFIG = DATA_DIR / APP_CONFIG_NAME
-    MACHINE, SCREEN_ORIENTATION = read_app_config(APP_CONFIG)
+    MACHINE, CONFIG, SCREEN_ORIENTATION = read_app_config(APP_CONFIG)
     DEFAULTS_DIR = HOME_DIR / DEFAULTS_FOLDER_NAME
     PROGRAMS_DIR = DATA_DIR / PROGRAMS_FOLDER_NAME
     TOOLS_DIR = DATA_DIR / TOOLS_FOLDER_NAME
+    MACHINES_DIR = DATA_DIR / MACHINES_FOLDER_NAME
 
 
 APP_DIR = app_dir()
@@ -137,7 +167,9 @@ DATA_DIR: Path  # the work folder
 DEFAULTS_DIR: Path
 PROGRAMS_DIR: Path
 TOOLS_DIR: Path
-MACHINE: str  # "3axis" or "5axis"
+MACHINES_DIR: Path  # nc_machines in the work folder
+MACHINE: str  # machine folder in nc_machines, e.g. "optimill_bf20"
+CONFIG: str  # its configuration, e.g. "3axis" or "5axis" (cnc_settings_<config>.ini)
 DEV_SOURCE_DIR: Path | None  # development: app_virtual_cnc\\, the source of defaults\\
 SCREEN_ORIENTATION: str  # "" = not in cnc_control.ini (older settings files have it)
 _set_folders()

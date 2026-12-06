@@ -3,8 +3,8 @@ import unittest
 from pathlib import Path
 
 from virtual_cnc.cnc_settings import (
-    MACHINE_MODELS,
     CncSettings,
+    default_model,
     load_settings,
     save_machine,
     save_orientation,
@@ -22,26 +22,33 @@ def write_settings(text: str) -> Path:
 class SettingsTests(unittest.TestCase):
     def test_release_default_settings(self) -> None:
         app_folder = Path(__file__).resolve().parents[1] / "app_virtual_cnc"  # what a release ships
+        machine_folder = app_folder / "nc_machines" / "optimill_bf20"
         expected = {"3axis": (239.2, 101.0617, -230.216, 0.0, 0.0),
                     "5axis": (351.696, 74.068, -195.216, 0.0, 0.0)}
         for machine, offset in expected.items():
-            settings = load_settings(app_folder / f"cnc_settings_{machine}.ini")
+            settings = load_settings(machine_folder / f"cnc_settings_{machine}.ini")
             self.assertEqual(
                 (settings.rapid_feed, settings.default_feed, settings.home_x, settings.home_y, settings.home_z),
                 (5000, 2500, 0, 0, 0))
-            self.assertEqual(settings.model, MACHINE_MODELS[machine])
-            self.assertTrue((app_folder / settings.model).is_file(), settings.model)
+            self.assertEqual(settings.model, default_model("optimill_bf20", machine))
+            self.assertTrue((machine_folder / settings.model).is_file(), settings.model)
             self.assertEqual(settings.work_offset, offset)
+        from virtual_cnc.app_paths import machine_choices
+        self.assertEqual(machine_choices(app_folder / "nc_machines"),
+                         [("optimill_bf20", "3axis"), ("optimill_bf20", "5axis")])
 
     def test_machine_and_screen_in_the_app_config(self) -> None:
         path = Path(tempfile.mkdtemp()) / "cnc_control.ini"
-        save_machine(path, "5axis")
+        save_machine(path, "optimill_bf20", "5axis")
         save_orientation(path, "landscape")
-        save_machine(path, "3axis")
+        save_machine(path, "my_mill", "3axis")
         from virtual_cnc.app_paths import read_app_config
-        self.assertEqual(read_app_config(path), ("3axis", "landscape"))
+        self.assertEqual(read_app_config(path), ("my_mill", "3axis", "landscape"))
+        self.assertIn("type = 3axis", path.read_text(encoding="utf-8"))  # for 1.6.1
         with self.assertRaises(ValueError):
-            save_machine(path, "4axis")
+            save_machine(path, "..", "3axis")
+        with self.assertRaises(ValueError):
+            save_machine(path, "optimill_bf20", "a/b")
 
     def test_values_and_inline_comments(self) -> None:
         path = write_settings(
@@ -60,7 +67,7 @@ class SettingsTests(unittest.TestCase):
         config = path.with_name("cnc_control.ini")
         config.write_text("[machine]\ntype = 5axis\n", encoding="utf-8-sig")
         from virtual_cnc.app_paths import read_app_config
-        self.assertEqual(read_app_config(config)[0], "5axis")
+        self.assertEqual(read_app_config(config)[:2], ("optimill_bf20", "5axis"))
 
     def test_missing_values_use_defaults(self) -> None:
         self.assertEqual(load_settings(write_settings("[home]\nx_mm = 10\n")).rapid_feed, 5000)

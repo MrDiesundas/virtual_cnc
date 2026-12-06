@@ -1,5 +1,5 @@
 # Build a release of the virtual CNC control:
-#   releases\CNC_Control_<version>\      CNC_Control.exe, CHANGELOG.md and defaults\
+#   releases\CNC_Control_<version>\      CNC_Control.exe, CHANGELOG.md, the manual and defaults\
 #   releases\CNC_Control_<version>.zip   the same folder zipped (left out with -NoZip)
 # defaults\ holds the files of app_virtual_cnc (see copy_defaults.ps1): that folder
 # holds only defaults. The app copies them into the user's work folder
@@ -38,6 +38,8 @@ New-Item -ItemType Directory -Force $out | Out-Null
 & (Join-Path $PSScriptRoot 'copy_defaults.ps1') -Target $out
 Copy-Item (Join-Path $root 'build\dist\CNC_Control.exe') $out -Force
 Copy-Item (Join-Path $root 'CHANGELOG.md') $out -Force
+Get-ChildItem (Join-Path $root 'docs') -Filter 'CNC_Control_Manual_*.pdf' |
+    ForEach-Object { Copy-Item $_.FullName $out -Force }  # the manual
 
 if (-not $NoZip) {
     Write-Host "Zipping $zip..."

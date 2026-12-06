@@ -21,6 +21,11 @@ from virtual_cnc.cnc_control import (
     read_axis_positions,
     read_holder_geometry,
     tool_build_commands,
+    linked_tool_commands,
+    read_design_document,
+    row_major,
+    tool_design_document,
+    write_tool_design,
     read_joint_limits,
     run_start_script,
 )
@@ -237,6 +242,57 @@ class CreateToolTests(unittest.TestCase):
             tool_build_commands(80, self.tool(diameter=0), self.HOLDER, "spindle:1")
 
 
+class ToolFileTests(unittest.TestCase):
+    """Tools as files of their own (nc_tools/T<n>.sc), origin at the gauge line."""
+    tool = CreateToolTests.tool
+
+    def test_design_holder_from_the_template_cutter_from_the_tool_file(self) -> None:
+        template = {"format": "solidcraft/77", "features": [
+            {"name": "T60 holder", "type": "cylinder", "radius": "20 mm", "height": "50"}]}
+        document = tool_design_document(80, self.tool(), template)
+        holder, cutter = document["features"]
+        self.assertEqual((document["name"], document["format"]), ("T80", "solidcraft/77"))
+        self.assertEqual((holder["radius"], holder["height"], holder["base"], holder["body_names"]),
+                         ("20 mm", "50", [0.0, 0.0, -50.0], ["T80"]))
+        self.assertEqual((cutter["radius"], cutter["height"], cutter["base"], cutter["participants"]),
+                         ("4 mm", "30", [0.0, 0.0, -80.0], ["T80"]))
+        default = tool_design_document(80, self.tool(), None)["features"][0]
+        self.assertEqual((default["radius"], default["height"]), ("16 mm", "45"))
+        with self.assertRaises(ValueError):
+            tool_design_document(80, self.tool(diameter=0))
+
+    def test_written_file_reads_back(self) -> None:
+        path = Path(tempfile.mkdtemp()) / "T80.sc"
+        document = tool_design_document(80, self.tool())
+        write_tool_design(path, document)
+        self.assertEqual(read_design_document(path), document)
+        self.assertIsNone(read_design_document(path.with_name("missing.sc")))
+
+    def test_link_at_the_gauge_pose_of_another_tool(self) -> None:
+        listed = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0],
+                  [-0.2, 137.05, 315.48, 1.0]]
+        gauge = row_major(listed)
+        self.assertEqual(gauge, [1.0, 0.0, 0.0, -0.2, 0.0, 1.0, 0.0, 137.05, 0.0, 0.0, 1.0, 315.48,
+                                 0.0, 0.0, 0.0, 1.0])
+        commands = linked_tool_commands(80, Path("C:/w/nc_tools/T80.sc"), gauge, "spindle_light:1")
+        insert, joint = commands[1]["params"], commands[2]["params"]
+        self.assertEqual((insert["name"], insert["to_matrix"]), ("T80", gauge))
+        self.assertEqual((joint["a"], joint["b"], joint["name"]),
+                         ("spindle_light:1", "T80:1", "tool-holder T80"))
+        self.assertEqual(joint["at"]["frame"], {"origin": [-0.2, 137.05, 315.48],
+                                                "x": [1.0, 0.0, 0.0], "z": [0.0, 0.0, 1.0]})
+        with self.assertRaises(ValueError):
+            row_major([[1, 0, 0]])
+
+    def test_shipped_tool_files_match_their_tool_data(self) -> None:
+        tools = Path(__file__).resolve().parents[1] / "app_virtual_cnc" / "nc_tools"
+        for number in (40, 60, 95, 99, 120):
+            document = read_design_document(tools / f"T{number}.sc")
+            self.assertIsNotNone(document, number)
+            self.assertEqual(document["features"][0]["name"], f"T{number} holder")
+            self.assertEqual(document["features"][0]["base"], [0.0, 0.0, -45.0])
+
+
 class HomeMovesTests(unittest.TestCase):
     def test_z_up_first_then_xy(self) -> None:
         moves = home_moves((10, -5, 0), (0, 0, 50), 5000)
@@ -397,3 +453,86 @@ class RestartCommandTests(unittest.TestCase):
             command, env = restart_command()
         self.assertEqual(command[1:], ["-m", "virtual_cnc"])
         self.assertNotIn("PYINSTALLER_RESET_ENVIRONMENT", env)
+
+
+class SolidCraftProcessTests(unittest.TestCase):
+    def test_process_names_lists_this_python(self) -> None:
+        import sys
+        from virtual_cnc.cnc_control import process_names
+        names = [name.lower() for name in process_names()]
+        self.assertIn(Path(sys.executable).name.lower(), names)
+
+    def test_solidcraft_running_by_name(self) -> None:
+        from virtual_cnc import cnc_control
+        with mock.patch.object(cnc_control, "process_names", return_value=["System", "SolidCraft.exe"]):
+            self.assertTrue(cnc_control.solidcraft_running())
+        with mock.patch.object(cnc_control, "process_names", return_value=["System"]):
+            self.assertFalse(cnc_control.solidcraft_running())
+        with mock.patch.object(cnc_control, "process_names", side_effect=OSError(5, "denied")):
+            self.assertFalse(cnc_control.solidcraft_running())
+
+
+class WaitForControlChannelTests(unittest.TestCase):
+    def test_takes_a_solidcraft_started_another_way(self) -> None:
+        from virtual_cnc import cnc_control
+        app = CncControlApp.__new__(CncControlApp)
+        app._ui = lambda *a, **k: None
+        other = mock.Mock(port=27878)
+        with mock.patch.object(cnc_control, "OTHER_SOLIDCRAFT_LOOK_S", 0.0), \
+                mock.patch.object(cnc_control, "read_control_token", side_effect=RuntimeError("none")), \
+                mock.patch.object(cnc_control, "find_running_solidcraft", return_value=other):
+            self.assertIs(app._wait_for_control_channel(27879), other)
+
+
+class SolidCraftExeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.folder = Path(tempfile.mkdtemp())
+        self.exe = self.folder / "SolidCraft" / "solidcraft.exe"
+        self.exe.parent.mkdir()
+        self.exe.write_bytes(b"MZ")
+        self.config = self.folder / "cnc_control.ini"
+        self.script = self.folder / "start_solidcraft.bat"
+
+    def find(self):
+        from virtual_cnc import cnc_control
+        with mock.patch.object(cnc_control, "SOLIDCRAFT_INSTALL_DIRS", (str(self.folder / "nowhere"),)):
+            return cnc_control.find_solidcraft_exe(self.config, self.script)
+
+    def test_from_the_settings(self) -> None:
+        self.config.write_text(f"[machine]\ntype = 3axis\n[solidcraft]\nexe = \"{self.exe}\"\n",
+                               encoding="utf-8")
+        self.assertEqual(self.find(), (self.exe, "[solidcraft] exe in cnc_control.ini"))
+
+    def test_from_the_start_script(self) -> None:
+        self.script.write_text(f'@echo off\r\nset "SOLIDCRAFT_EXE={self.exe}"\r\n', encoding="utf-8")
+        self.assertEqual(self.find(), (self.exe, "SOLIDCRAFT_EXE in start_solidcraft.bat"))
+
+    def test_from_an_install_folder(self) -> None:
+        from virtual_cnc import cnc_control
+        with mock.patch.object(cnc_control, "SOLIDCRAFT_INSTALL_DIRS", (str(self.exe.parent),)):
+            self.assertEqual(cnc_control.find_solidcraft_exe(self.config, self.script),
+                             (self.exe, "install folder"))
+
+    def test_not_found_names_the_places(self) -> None:
+        self.script.write_text('set "SOLIDCRAFT_EXE=X:\\nowhere\\solidcraft.exe"\r\n',
+                               encoding="utf-8")
+        exe, looked = self.find()
+        self.assertIsNone(exe)
+        self.assertIn("X:\\nowhere\\solidcraft.exe", looked)
+
+    def test_start_passes_port_and_model_without_the_exe_variables(self) -> None:
+        from virtual_cnc import cnc_control
+        model = self.folder / "optimill_f20_cpl.sc"
+        with mock.patch.object(cnc_control.subprocess, "Popen") as popen, \
+                mock.patch.dict(os.environ, {"TCL_LIBRARY": "x", "_PYI_ARCHIVE_FILE": "y"}):
+            cnc_control.start_solidcraft(self.exe, 27885, model)
+        args, kwargs = popen.call_args
+        self.assertEqual(args[0], [str(self.exe), "--control", "27885", str(model)])
+        self.assertNotIn("TCL_LIBRARY", kwargs["env"])
+        self.assertNotIn("_PYI_ARCHIVE_FILE", kwargs["env"])
+        self.assertIn("PATH", {key.upper() for key in kwargs["env"]})
+
+    def test_start_failure_is_reported(self) -> None:
+        from virtual_cnc import cnc_control
+        with self.assertRaises(RuntimeError):
+            cnc_control.start_solidcraft(self.folder / "missing.exe", 27885, self.folder / "m.sc")

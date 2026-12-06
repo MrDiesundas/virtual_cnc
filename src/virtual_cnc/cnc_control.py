@@ -8,6 +8,7 @@ SolidCraft at the programmed feed; T.. M6 shows the tool's body and hides the ot
 
 from __future__ import annotations
 
+import configparser
 import json
 import logging
 import logging.handlers
@@ -23,6 +24,7 @@ import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -39,20 +41,22 @@ from .app_paths import (
     DATA_DIR,
     DEFAULTS_DIR,
     HOME_DIR,
+    CONFIG,
     MACHINE,
-    MACHINES,
+    MACHINES_DIR,
     PROGRAMS_DIR,
     SCREEN_ORIENTATION,
     DEV_SOURCE_DIR,
-    settings_file_name,
+    machine_choices,
+    settings_file,
 )
 from .cnc_settings import (
     MACHINE_LIMITS,
-    MACHINE_MODELS,
-    MACHINE_NAMES,
     ORIENTATIONS,
     SETTINGS_FILE,
     CncSettings,
+    choice_text,
+    default_model,
     load_settings,
     save_machine,
     save_orientation,
@@ -231,18 +235,51 @@ def find_running_solidcraft(timeout: float = 1.0) -> ControlClient | None:
 
 SOLIDCRAFT_PROCESS = "solidcraft.exe"
 RUNNING_SOLIDCRAFT_WAIT_S = 15.0
+OTHER_SOLIDCRAFT_LOOK_S = 3.0  # while waiting for the started one: look for any other
+
+
+def process_names() -> list[str]:
+    """Names of the running processes, read with the Windows API (no tasklist: its output
+    is in the language of Windows, and it can hang on some PCs)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class ProcessEntry(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("usage", wintypes.DWORD),
+                    ("process_id", wintypes.DWORD), ("heap_id", ctypes.c_size_t),
+                    ("module_id", wintypes.DWORD), ("threads", wintypes.DWORD),
+                    ("parent_id", wintypes.DWORD), ("priority", ctypes.c_long),
+                    ("flags", wintypes.DWORD), ("exe_file", ctypes.c_wchar * 260)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessEntry)]
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessEntry)]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    snapshot = kernel32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if not snapshot or snapshot == wintypes.HANDLE(-1).value:
+        raise OSError(ctypes.get_last_error(), "CreateToolhelp32Snapshot failed")
+    names = []
+    try:
+        entry = ProcessEntry()
+        entry.size = ctypes.sizeof(ProcessEntry)
+        more = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while more:
+            names.append(entry.exe_file)
+            more = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return names
 
 
 def solidcraft_running() -> bool:
-    """Whether a SolidCraft process runs for this user (even if it does not answer)."""
+    """Whether a SolidCraft process runs (even if it does not answer)."""
     try:
-        result = subprocess.run(
-            ["tasklist", "/FI", f"IMAGENAME eq {SOLIDCRAFT_PROCESS}", "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, timeout=10,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.SubprocessError):
+        return any(name.lower() == SOLIDCRAFT_PROCESS for name in process_names())
+    except (AttributeError, OSError, ValueError) as exc:
+        log.warning("could not list the processes: %s", exc)
         return False
-    return SOLIDCRAFT_PROCESS.lower() in result.stdout.lower()
 
 
 def restart_command() -> tuple[list[str], dict[str, str]]:
@@ -258,6 +295,72 @@ def restart_command() -> tuple[list[str], dict[str, str]]:
         env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
         return [sys.executable] + sys.argv[1:], env
     return [sys.executable, "-m", "virtual_cnc"] + sys.argv[1:], env
+
+
+# Where SolidCraft's installer puts it (Windows does not record the folder).
+SOLIDCRAFT_INSTALL_DIRS = (r"%ProgramFiles%\SolidCraft", r"%ProgramFiles(x86)%\SolidCraft",
+                           r"%LOCALAPPDATA%\Programs\SolidCraft")
+
+
+def exe_from_start_script(script: Path) -> str:
+    """The SOLIDCRAFT_EXE path set in start_solidcraft.bat ("" if none), so a path the
+    user adapted there still counts."""
+    try:
+        text = script.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    match = re.search(r'^\s*set\s+"?SOLIDCRAFT_EXE=([^"\r\n]+)"?', text, re.IGNORECASE | re.MULTILINE)
+    return os.path.expandvars(match.group(1).strip()) if match else ""
+
+
+def find_solidcraft_exe(config: Path | None = None, script: Path | None = None,
+                        ) -> tuple[Path | None, str]:
+    """(solidcraft.exe, where the path came from), or (None, the places looked at).
+    Order: [solidcraft] exe in cnc_control.ini, SOLIDCRAFT_EXE in start_solidcraft.bat,
+    the usual install folders."""
+    config = config or APP_CONFIG
+    script = script or START_SCRIPT
+    looked: list[str] = []
+    parser = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))
+    try:
+        with config.open(encoding="utf-8-sig") as file:
+            parser.read_file(file)
+    except (OSError, configparser.Error):
+        pass
+    configured = os.path.expandvars(parser.get("solidcraft", "exe", fallback="").strip().strip('"'))
+    candidates = []
+    if configured:
+        candidates.append((configured, f"[solidcraft] exe in {config.name}"))
+    in_script = exe_from_start_script(script)
+    if in_script:
+        candidates.append((in_script, f"SOLIDCRAFT_EXE in {script.name}"))
+    for folder in SOLIDCRAFT_INSTALL_DIRS:
+        expanded = os.path.expandvars(folder)
+        if "%" not in expanded:
+            candidates.append((str(Path(expanded) / SOLIDCRAFT_PROCESS), "install folder"))
+    for path, source in candidates:
+        if Path(path).is_file():
+            return Path(path), source
+        looked.append(path)
+    return None, ", ".join(dict.fromkeys(looked))
+
+
+def start_solidcraft(exe: Path, port: int, model: Path) -> None:
+    """Start SolidCraft in remote mode on port with model, directly (no batch file, no
+    console). It runs on its own: closing the control leaves it open."""
+    # Not the release exe's own variables (Tcl/Tk paths, PyInstaller's temporary folder).
+    env = {key: value for key, value in os.environ.items()
+           if not key.upper().startswith(("_PYI", "_MEI"))
+           and key.upper() not in ("TCL_LIBRARY", "TK_LIBRARY", "PYINSTALLER_RESET_ENVIRONMENT")}
+    flags = (getattr(subprocess, "DETACHED_PROCESS", 0)
+             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    try:
+        subprocess.Popen(
+            [str(exe), "--control", str(port), str(model)], cwd=str(model.parent), env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            close_fds=True, creationflags=flags)
+    except OSError as exc:
+        raise RuntimeError(f"could not start {exe}: {exc}") from exc
 
 
 def run_start_script(port: int, script: Path | None = None, model: Path | None = None) -> None:
@@ -354,6 +457,102 @@ def tool_build_commands(number: int, data: ToolData, holder: HolderGeometry,
          "params": {"type": "rigid", "a": spindle_occurrence, "b": f"{name}:1",
                     "name": f"tool-holder {name}", "quiet": True}},
         {"command": "browser.visibility", "params": {"visible": False, "items": [name]}},
+    ]
+
+
+# Tools as files of their own (since 1.6.2): nc_tools\T<n>.sc, linked into each machine's
+# model, so every machine uses the same tools. Origin = gauge line (spindle nose) on
+# the tool axis, Z up: the holder from Z-45 to Z0, the cutter below it.
+TOOL_FILE_FORMAT = "solidcraft/76"  # used when no other tool file shows SolidCraft's format
+TOOL_HOLDER_RADIUS = "16 mm"
+TOOL_HOLDER_HEIGHT = "45"
+
+
+def tool_design_document(number: int, data: ToolData, template: dict[str, Any] | None = None
+                         ) -> dict[str, Any]:
+    """The design (document.json) of the tool file T<number>.sc: the holder of template
+    (another tool file's design: its "<T> holder" cylinder; default Ø32 x 45) and the
+    cutter of the tool file (Ø FluteDiameter, FreeLength long), as one body T<number>."""
+    if data.diameter <= 0:
+        raise ValueError(f"T{number}: the tool file gives no FluteDiameter.")
+    name = f"T{number}"
+    radius, height = TOOL_HOLDER_RADIUS, TOOL_HOLDER_HEIGHT
+    file_format = TOOL_FILE_FORMAT
+    if template:
+        file_format = str(template.get("format", file_format))
+        holder = next((f for f in template.get("features", [])
+                       if str(f.get("name", "")).endswith(" holder") and f.get("type") == "cylinder"), None)
+        if holder:
+            radius, height = str(holder["radius"]), str(holder["height"])
+    holder_height = float(height)
+    length = cutter_length(data)
+    return {
+        "features": [
+            {"axis": [0.0, 0.0, 1.0], "base": [0.0, 0.0, -holder_height], "body_names": [name],
+             "height": height, "id": 1, "name": f"{name} holder", "operation": "new_body",
+             "param_names": ["d1", "d2"], "radius": radius, "requested_body_names": [name],
+             "suppressed": False, "type": "cylinder"},
+            {"axis": [0.0, 0.0, 1.0], "base": [0.0, 0.0, round(-holder_height - length, 6)],
+             "height": f"{length:g}", "id": 2, "name": f"{name} cutter", "operation": "join",
+             "param_names": ["d3", "d4"], "participants": [name],
+             "radius": f"{data.diameter / 2:g} mm", "suppressed": False, "type": "cylinder"},
+        ],
+        "format": file_format,
+        "name": name,
+        "next_component_color_index": 0,
+        "next_id": 3,
+        "params": [],
+        "units": "mm",
+    }
+
+
+def write_tool_design(path: Path, document: dict[str, Any]) -> None:
+    """Write a SolidCraft design file (.sc: a zip with document.json); SolidCraft builds
+    its bodies when it reads it. Via a temporary file, so no half file is left."""
+    temporary = path.with_name(path.name + ".tmp")
+    with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("document.json", json.dumps(document, indent=1))
+        archive.writestr("container.json", '{"format":"solidcraft-container/1"}')
+    os.replace(temporary, path)
+
+
+def read_design_document(path: Path) -> dict[str, Any] | None:
+    """document.json of a .sc file, or None."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            document = json.loads(archive.read("document.json"))
+        return document if isinstance(document, dict) else None
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+        return None
+
+
+def row_major(transform: Any) -> list[float]:
+    """An occurrence transform as SolidCraft lists it (4 rows: the X, Y, Z axes and the
+    position, each with a 4th number) as the row-major 4x4 matrix commands take."""
+    rows = [[float(v) for v in row] for row in transform]
+    if len(rows) != 4 or any(len(row) != 4 for row in rows):
+        raise ValueError(f"not a 4x4 transform: {transform}")
+    return [rows[column][row] for row in range(4) for column in range(4)]
+
+
+def linked_tool_commands(number: int, path: Path, gauge: list[float],
+                         spindle_occurrence: str) -> list[dict[str, Any]]:
+    """SolidCraft commands that link the tool file path as tool T<number>: placed with
+    its origin on the gauge pose (row-major 4x4, that of another tool), a rigid joint
+    "tool-holder T<number>" to the spindle there, hidden."""
+    name = f"T{number}"
+    origin = [gauge[3], gauge[7], gauge[11]]
+    x_axis, z_axis = [gauge[0], gauge[4], gauge[8]], [gauge[2], gauge[6], gauge[10]]
+    return [
+        {"command": "component.activate", "params": {"component": 0}},
+        {"command": "component.insert_design",
+         "params": {"path": str(path), "name": name, "to_matrix": gauge}},
+        {"command": "joint.as_built",
+         "params": {"type": "rigid", "a": spindle_occurrence, "b": f"{name}:1",
+                    "at": {"frame": {"origin": origin, "x": x_axis, "z": z_axis}},
+                    "name": f"tool-holder {name}", "quiet": True}},
+        {"command": "browser.visibility", "params": {"visible": False, "items": [name]}},
+        {"command": "browser.visibility", "params": {"visible": False, "joints": [f"tool-holder {name}"]}},
     ]
 
 
@@ -615,12 +814,13 @@ class CncControlApp:
         settings_error: str | None = None
         try:
             self.settings = load_settings(SETTINGS_FILE, limits=None,
-                                          default_model=MACHINE_MODELS[MACHINE])
+                                          default_model=default_model(MACHINE, CONFIG))
         except ValueError as exc:
-            self.settings = CncSettings(model=MACHINE_MODELS[MACHINE])
+            self.settings = CncSettings(model=default_model(MACHINE, CONFIG))
             settings_error = f"Settings not loaded ({exc}); using defaults."
 
-        self.design_file = DATA_DIR / self.settings.model
+        # [machine] model is relative to the settings file (its machine folder)
+        self.design_file = SETTINGS_FILE.parent / self.settings.model
         # Machine travel; replaced by the model's joint limits when SolidCraft connects.
         # X, Y, Z, A, B; None for a rotary axis the model does not have.
         self.axis_limits: tuple[tuple[float, float] | None, ...] = MACHINE_LIMITS + (None, None)
@@ -1147,12 +1347,16 @@ class CncControlApp:
         machine = tk.Frame(box, bg=PANEL)
         machine.pack(anchor="w", padx=16, pady=(0, 16))
         label(machine, "Machine", CYAN, 10).pack(side=tk.LEFT, padx=(0, 16))
-        self.machine_choice_buttons: dict[str, tk.Button] = {}
-        for name in MACHINES:
-            button = flat_button(machine, MACHINE_NAMES[name], lambda n=name: self.choose_machine(n),
+        self.machine_choice_buttons: dict[tuple[str, str], tk.Button] = {}
+        # every nc_machines\<machine>\cnc_settings_<config>.ini of the work folder
+        choices = machine_choices(MACHINES_DIR)
+        if (MACHINE, CONFIG) not in choices:
+            choices.append((MACHINE, CONFIG))
+        for name in choices:
+            button = flat_button(machine, choice_text(*name), lambda n=name: self.choose_machine(*n),
                                  width=22, height=2)
             button.pack(side=tk.LEFT, padx=(0, 8))
-            active = name == MACHINE
+            active = name == (MACHINE, CONFIG)
             button.configure(bg=TAB_ACTIVE if active else BTN,
                              highlightbackground=CYAN if active else EDGE)
             self.machine_choice_buttons[name] = button
@@ -1180,7 +1384,7 @@ class CncControlApp:
         rows = [
             ("Version", f"{__version__}, released {RELEASE_DATE}"),
             ("Model", f"{self.design_file}  ([machine] model in the settings file)"),
-            ("Start script", f"{START_SCRIPT}  (holds the SolidCraft path)"),
+            ("SolidCraft", self._solidcraft_text()),
             ("Settings file", str(SETTINGS_FILE)),
             ("G00 rapid", f"{self.settings.rapid_feed:g} mm/min"),
             ("G01 default feed", f"{self.settings.default_feed:g} mm/min (until the program sets F)"),
@@ -1229,22 +1433,27 @@ class CncControlApp:
         self.jog_abort.set()
         self.root.destroy()
 
-    def choose_machine(self, machine: str) -> None:
-        """F1 Machine: 3 axis / 5 axis. Each has its own settings file and model."""
-        if machine == MACHINE or not self._can_restart():
+    def choose_machine(self, machine: str, config: str) -> None:
+        """F1 Machine: a machine of nc_machines and its configuration (3 axis / 5 axis).
+        Each has its own settings file there, which names its model."""
+        if (machine, config) == (MACHINE, CONFIG) or not self._can_restart():
             return
-        model = MACHINE_MODELS[machine]
+        path = settings_file(MACHINES_DIR, machine, config)
+        try:
+            model = load_settings(path, limits=None, default_model=default_model(machine, config)).model
+        except ValueError:
+            model = default_model(machine, config)
+        name = choice_text(machine, config).replace("\n", " ")
         if not messagebox.askokcancel(
-                "Machine", f"Switch to {MACHINE_NAMES[machine]}?\n\nThe control restarts with "
-                f"{settings_file_name(machine)} and opens its model (normally {model}) in SolidCraft.",
-                parent=self.root):
+                "Machine", f"Switch to {name}?\n\nThe control restarts with {path} and opens "
+                f"its model {model} in SolidCraft.", parent=self.root):
             return
         try:
-            save_machine(APP_CONFIG, machine)
+            save_machine(APP_CONFIG, machine, config)
         except (OSError, ValueError) as exc:
             self.status.set(f"Machine not switched: cannot write {APP_CONFIG}: {exc}")
             return
-        self._restart(f"machine {machine}")
+        self._restart(f"machine {machine} {config}")
 
     def open_work_folder(self) -> None:
         """F1 Open: show the work folder in Windows Explorer."""
@@ -1343,6 +1552,8 @@ class CncControlApp:
         choices: dict[str, tk.BooleanVar] = {}
         notes = {"cnc_settings_3axis.ini": "your 3-axis G54, home, feeds",
                  "cnc_settings_5axis.ini": "your 5-axis G54, home, feeds"}
+        notes = {name: notes[name.rsplit("/", 1)[-1]] for name, _ in differing
+                 if name.rsplit("/", 1)[-1] in notes}
         for index, (name, state) in enumerate(differing):
             locked = name.lower().endswith(".sc") and lock_file(DATA_DIR / name).exists()
             note = notes.get(name, "")
@@ -1436,7 +1647,8 @@ class CncControlApp:
                                               font=F(FONT, 10, "bold"), width=24, height=2)
         self.create_tool_button.pack(side=tk.LEFT, padx=(8, 0))
         legend = label(box, "Yellow: tool exists in the CAD model. Highlighted: in the spindle. "
-                            "Create: builds holder and cutter from the tool file (Z goes to 0 first).",
+                            "Create: writes nc_tools\\T<n>.sc (holder and cutter from the tool file) unless it "
+                            "exists, and links it into the model like the other tools.",
                        MUTED, 9, justify=tk.LEFT, wraplength=900)
         legend.grid(row=4, column=0, sticky="w", padx=16, pady=(0, 12))
         self.wrapping_labels.append(legend)
@@ -1999,7 +2211,11 @@ class CncControlApp:
         started = time.monotonic()
         try:
             client = found or find_running_solidcraft()
-            if client is None and solidcraft_running():
+            running = client is None and solidcraft_running()
+            if client is None:
+                log.info("no SolidCraft answers; a SolidCraft process %s",
+                         "runs" if running else "does not run")
+            if running:
                 # Busy (loading, a dialog open) or just starting: give it time rather
                 # than start a second SolidCraft next to it.
                 self._ui(self.status.set, "SolidCraft is running: waiting for its control channel...")
@@ -2016,13 +2232,27 @@ class CncControlApp:
                 reused = True
             else:
                 port = find_available_port()
-                self._ui(self.status.set, f"Starting SolidCraft with {START_SCRIPT.name}...")
-                log.info("starting SolidCraft on port %s with %s", port, self.design_file.name)
-                run_start_script(port, model=self.design_file)
+                exe, source = find_solidcraft_exe()
+                if exe is not None:
+                    self._ui(self.status.set, f"Starting SolidCraft ({exe})...")
+                    log.info("starting %s (%s) on port %s with %s", exe, source, port,
+                             self.design_file.name)
+                    if not self.design_file.is_file():
+                        raise RuntimeError(f"model not found: {self.design_file}")
+                    start_solidcraft(exe, port, self.design_file)
+                else:
+                    log.info("solidcraft.exe not found (looked at %s); trying %s", source,
+                             START_SCRIPT.name)
+                    self._ui(self.status.set, f"Starting SolidCraft with {START_SCRIPT.name}...")
+                    run_start_script(port, model=self.design_file)
+                    log.info("%s returned after %.1f s", START_SCRIPT.name,
+                             time.monotonic() - started)
                 self._ui(self.status.set,
                          f"SolidCraft started; waiting for its control channel on port {port}...")
                 client = self._wait_for_control_channel(port)
-                log.info("control channel answered after %.1f s", time.monotonic() - started)
+                reused = client.port != port  # one started another way answered first
+                log.info("control channel on port %s answered after %.1f s", client.port,
+                         time.monotonic() - started)
             client.timeout = CLIENT_TIMEOUT_S
             opened = reused and self._show_model(client)
             coordinate_index, positions, limits = self._wait_for_model(client, reused and not opened)
@@ -2039,6 +2269,10 @@ class CncControlApp:
             log.warning("connect failed after %.1f s: %s: %s", time.monotonic() - started,
                         type(exc).__name__, exc)
             self._ui(self._connection_failed, str(exc) or type(exc).__name__, found is not None)
+            return
+        except Exception as exc:  # a bug: log it, and never leave the GUI stuck "connecting"
+            log.exception("connect failed after %.1f s", time.monotonic() - started)
+            self._ui(self._connection_failed, f"{type(exc).__name__}: {exc}", found is not None)
             return
         self._ui(self._connected, client, coordinate_index, positions, reused, tools, current_tool,
                  limits)
@@ -2129,8 +2363,16 @@ class CncControlApp:
         start = time.monotonic()
         end_time = start + CONNECT_TIMEOUT_S
         last_error: Exception | None = None
+        next_look = start + OTHER_SOLIDCRAFT_LOOK_S
         while time.monotonic() < end_time:
             self._ui(self._set_link, "starting", f"{time.monotonic() - start:.0f} s")
+            if time.monotonic() >= next_look:
+                # A SolidCraft started another way (e.g. start_solidcraft.bat by double-click)
+                # is taken too, instead of waiting out the timeout for ours.
+                next_look = time.monotonic() + OTHER_SOLIDCRAFT_LOOK_S
+                other = find_running_solidcraft(timeout=0.5)
+                if other is not None:
+                    return other
             try:
                 token = read_control_token(port)
                 if not token:
@@ -2144,6 +2386,14 @@ class CncControlApp:
         detail = f" Last error: {last_error}" if last_error else ""
         raise RuntimeError(f"Timed out after {CONNECT_TIMEOUT_S} s waiting for SolidCraft's "
                            f"control channel.{detail}")
+
+    def _solidcraft_text(self) -> str:
+        """F1: the solidcraft.exe the control starts, and where its path came from."""
+        exe, source = find_solidcraft_exe()
+        if exe is not None:
+            return f"{exe}  (from the {source}; started directly)"
+        return (f"solidcraft.exe not found (looked at {source}): set [solidcraft] exe = <path> "
+                f"in {APP_CONFIG}; until then {START_SCRIPT.name} is used")
 
     def _defaults_text(self) -> str:
         """F1: the release's defaults\\ folder and which of the user's files differ from it."""
@@ -2417,37 +2667,72 @@ class CncControlApp:
         threading.Thread(target=self._create_tool, args=(number, data), daemon=True).start()
 
     def _create_tool(self, number: int, data: ToolData) -> None:
-        """Worker: Z to 0 (where the tools were built), then build T<number> in SolidCraft."""
+        """Worker: add T<number> to the model like its other tools. Linked tools (tool
+        files in nc_tools): write nc_tools\\T<number>.sc unless it exists, link it at the
+        gauge line of another tool. Tools built in the model (older models): Z to 0 (where
+        they were built), then build it there."""
         try:
-            x, y, _ = self.position
-            for move in home_moves(self.position, (x, y, 0.0), self.settings.rapid_feed):
-                self._execute_move(move, (0.0, 0.0, 0.0))
-            if self.stop_event.is_set():
-                raise RuntimeError("stopped.")
             assert self.client is not None
-            reference = sorted(self.tools)[0]
-            reference_name = self.tools[reference]
+            reference_name = self.tools[sorted(self.tools)[0]]
             with self.client_lock:
-                holder = read_holder_geometry(
-                    self.client.execute("timeline.inspect", {"feature": f"{reference_name} holder"}))
                 joint = self.client.execute("joint.inspect", {"joint": f"tool-holder {reference_name}"})
                 try:
                     spindle = str(joint["joints"][0]["a"]["occurrence_name"])
                 except (KeyError, IndexError, TypeError):
                     spindle = "spindle:1"
-                reply = self.client.call("engine.batch", {
-                    "commands": tool_build_commands(number, data, holder, spindle)})
-            failed = reply.get("failed") if isinstance(reply, dict) else None
-            if failed:
-                detail = failed.get("error", failed) if isinstance(failed, dict) else failed
-                raise RuntimeError(f"SolidCraft refused it (nothing was changed): {detail}")
+                try:
+                    holder: HolderGeometry | None = read_holder_geometry(
+                        self.client.execute("timeline.inspect", {"feature": f"{reference_name} holder"}))
+                except RuntimeError:
+                    holder = None  # no holder feature in the model: its tools are linked files
+            if holder is None:
+                how = self._link_tool(number, data, reference_name, spindle)
+            else:
+                x, y, _ = self.position
+                for move in home_moves(self.position, (x, y, 0.0), self.settings.rapid_feed):
+                    self._execute_move(move, (0.0, 0.0, 0.0))
+                if self.stop_event.is_set():
+                    raise RuntimeError("stopped.")
+                self._run_batch(tool_build_commands(number, data, holder, spindle))
+                how = (f"created in the CAD model: holder and Ø{data.diameter:g} x "
+                       f"{cutter_length(data):g} mm cutter")
         except (OSError, RuntimeError, ValueError) as exc:
             self._ui(self._tool_created, number, f"Could not create T{number}: {exc}", False)
             return
         self._ui(self._tool_created, number,
-                 f"T{number} created in the CAD model: holder and Ø{data.diameter:g} x "
-                 f"{cutter_length(data):g} mm cutter (hidden; load it with M6). "
-                 "Save the model in SolidCraft to keep it.", True)
+                 f"T{number} {how} (hidden; load it with M6). Save the model in SolidCraft to keep it.",
+                 True)
+
+    def _run_batch(self, commands: list[dict[str, Any]]) -> None:
+        """Run commands in SolidCraft as one step: all or nothing."""
+        assert self.client is not None
+        with self.client_lock:
+            reply = self.client.call("engine.batch", {"commands": commands})
+        failed = reply.get("failed") if isinstance(reply, dict) else None
+        if failed:
+            detail = failed.get("error", failed) if isinstance(failed, dict) else failed
+            raise RuntimeError(f"SolidCraft refused it (nothing was changed): {detail}")
+
+    def _link_tool(self, number: int, data: ToolData, reference_name: str, spindle: str) -> str:
+        """Link nc_tools\\T<number>.sc into the model where reference_name sits (its origin
+        is the gauge line); write the file first unless it exists. Returns what was done."""
+        assert self.client is not None
+        path = TOOLS_DIR / f"T{number}.sc"
+        written = not path.exists()
+        if written:
+            template = read_design_document(TOOLS_DIR / f"{reference_name}.sc")
+            write_tool_design(path, tool_design_document(number, data, template))
+            log.info("tool file %s written", path)
+        with self.client_lock:
+            listing = self.client.execute("component.list", {"compact": True})
+        try:
+            transform = next(o["transform"] for c in listing["components"] for o in c["occurrences"]
+                             if o.get("name") == f"{reference_name}:1")
+        except (KeyError, TypeError, StopIteration) as exc:
+            raise RuntimeError(f"cannot find where {reference_name} sits in the model") from exc
+        self._run_batch(linked_tool_commands(number, path, row_major(transform), spindle))
+        return (f"linked from {path.name}" + (f" (written: holder and Ø{data.diameter:g} x "
+                                              f"{cutter_length(data):g} mm cutter)" if written else ""))
 
     def _tool_created(self, number: int, message: str, ok: bool) -> None:
         if ok:
@@ -3360,6 +3645,13 @@ def setup_log(path: Path = LOG_FILE) -> None:
     log.addHandler(handler)
     log.setLevel(logging.INFO)
 
+    # The window has no console: errors nobody catches would vanish without a trace.
+    def thread_error(args: threading.ExceptHookArgs) -> None:
+        log.error("error in thread %s", args.thread.name if args.thread else "?",
+                  exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+
+    threading.excepthook = thread_error
+
 
 def system_description() -> str:
     """Windows version (11 from build 22000; Python names it 10), and the RAM, for the log."""
@@ -3397,7 +3689,7 @@ def main() -> None:
     setup_log()
     log.info("start %s (%s) on %s, Python %s", __version__, RELEASE_DATE, system_description(),
              platform.python_version())
-    log.info("app folder %s, work folder %s, machine %s", HOME_DIR, DATA_DIR, MACHINE)
+    log.info("app folder %s, work folder %s, machine %s %s", HOME_DIR, DATA_DIR, MACHINE, CONFIG)
     taken_over: list[str] = []
     if first_start:
         # A new work folder: take over the files an earlier version (1.5.0 and before)

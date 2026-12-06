@@ -12,10 +12,12 @@ src/virtual_cnc/     the Python package (cnc_control.py = GUI, nc_interpreter.py
                      cnc_settings.py, tool_table.py, app_paths.py, joint_control.py)
 tests/               unit tests (+ default.nc as test data)
 app_virtual_cnc/     the defaults: exactly what a release ships in defaults\ (edit
-  cnc_settings_3axis.ini, cnc_settings_5axis.ini,   defaults for users here)
-  optimill_f20_cpl.sc, optimill_f20_5axis_cpl.sc, start_solidcraft.bat,
+  start_solidcraft.bat                              defaults for users here)
+  nc_machines/       one subfolder per machine: models, part files, settings
+    optimill_bf20/   Optimill BF20: cnc_settings_3axis.ini, cnc_settings_5axis.ini,
+                     _optimill_bf20_3axis_cpl.sc, _optimill_bf20_5axis_cpl.sc, ...
   nc_programms/      NC programs (subfolders too)
-  nc_tools/          tool files of the tools in the model (*.tol, *.txt)
+  nc_tools/          tool data (*.tol, *.txt) and tool models (T<n>.sc), for all machines
 dev_install/         not in git: a Python start uses it like an unzipped release
   defaults/          refreshed from app_virtual_cnc at every start
 machine_cad/         CAD sources, never shipped (BF20 obj/FCStd, spindle, and
@@ -56,11 +58,16 @@ never touch an installed release's files). So:
   from the work folder.
 - Your test settings (G54 from probing and ZERO) are in the work folder and are
   never shipped.
-- The 5-axis model in `app_virtual_cnc\` is a copy of
-  `cad\optimill_f20_5axis_cpl.sc`: copy it again after changing the CAD one.
+- The machine models are edited in place, in `app_virtual_cnc\nc_machines\optimill_bf20\`
+  (`_optimill_bf20_3axis_cpl.sc`, `_optimill_bf20_5axis_cpl.sc`, the `*_light.sc` part
+  files and `work_piece_2.step`); the tools they link are `app_virtual_cnc\nc_tools\T<n>.sc`
+  (`../../nc_tools/T<n>.sc` from the model).
 
-SolidCraft must be installed at `C:\Program Files\SolidCraft\solidcraft.exe`
-(set in `start_solidcraft.bat`).
+The control starts `solidcraft.exe` itself. It takes the path from
+`[solidcraft] exe = ...` in `cnc_control.ini` (work folder), else from
+`SOLIDCRAFT_EXE` in `start_solidcraft.bat`, else from the install folders
+`%ProgramFiles%\SolidCraft`, `%ProgramFiles(x86)%\SolidCraft` and
+`%LOCALAPPDATA%\Programs\SolidCraft`. F1 SETUP shows which one it uses.
 
 ## Release
 
@@ -88,10 +95,12 @@ target PC.
   what a release brings: the exe, `CHANGELOG.md` and `defaults\`. An update may
   replace it as a whole.
 - **Work folder**, fixed: `%USERPROFILE%\VirtualCNC` (`C:\Users\<name>\VirtualCNC`;
-  Python starts: `VirtualCNC_dev`). The user's files: both settings files, the models,
-  `start_solidcraft.bat`, `nc_programms\`, `nc_tools\`, `cnc_control.log`,
-  `defaults_installed.json`, `backup\` and `cnc_control.ini` (the F1 choices:
-  `[machine] type` 3axis / 5axis and `[screen] orientation`). Visible in Explorer,
+  Python starts: `VirtualCNC_dev`). The user's files: `nc_machines\` (per machine its
+  models and settings files), `start_solidcraft.bat`, `nc_programms\`, `nc_tools\`,
+  `cnc_control.log`, `defaults_installed.json`, `backup\` and `cnc_control.ini` (the
+  F1 choices: `[machine] name` and `config`, e.g. `optimill_bf20` and `3axis`, and
+  `[screen] orientation`; 1.6.1 and before had only `[machine] type`, which is read
+  as the configuration of `optimill_bf20`). Visible in Explorer,
   writable without admin rights, per Windows user, not synced by OneDrive. F1 SETUP
   shows it; **Open** shows it in Windows Explorer.
 - **First start** (the work folder does not exist): it is created, the files a
@@ -99,10 +108,17 @@ target PC.
   `start_solidcraft.bat`, `nc_programms\`, `nc_tools\`) are copied into it (never
   moved, never overwriting), and then the defaults fill in the rest. An older
   `cnc_settings.ini` becomes `cnc_settings_3axis.ini`, so the user's G54 is kept.
-- **Machine** (F1 toggle 3 axis / 5 axis): each has its own settings file in the work
-  folder, `cnc_settings_3axis.ini` and `cnc_settings_5axis.ini`, with its own G54,
-  home and model (`optimill_f20_cpl.sc` / `optimill_f20_5axis_cpl.sc`). Switching
-  restarts the control. When it connects to a running SolidCraft, it shows the
+- **Machines** (`nc_machines\<machine>\`): each machine has a folder with its models
+  and one settings file per configuration, `cnc_settings_<config>.ini` (Optimill BF20:
+  `cnc_settings_3axis.ini`, `cnc_settings_5axis.ini`), each with its own G54, home,
+  feeds and `[machine] model` (relative to the settings file, e.g.
+  `_optimill_bf20_3axis_cpl.sc`). F1 SETUP shows a button for every settings file it
+  finds there ("optimill_bf20 / 3 axis", ...); a new machine is a new folder with a
+  settings file and its model, no code change. Switching restarts the control.
+  The settings of 1.6.1 and before (in the work folder itself) move into
+  `nc_machines\optimill_bf20\` at the first start of 1.6.2: changed ones keep their
+  G54 and get the light model (a model of your own keeps its file), unchanged ones go
+  to `backup\` and the new defaults take their place. When it connects to a running SolidCraft, it shows the
   machine's model if it is open there (it compares the file path), else opens it in
   a new tab; a SolidCraft it starts opens that model.
 
@@ -205,7 +221,7 @@ view left, the G code (or jog panel) with its buttons right.
 **A and B axis:** F2 and F3 also show a 4th and 5th axis (A and B, degrees) like the
 MASSO: readouts with ZERO above feed and tool, rows in the MACHINE box and A-/A+,
 B-/B+ jog buttons (steps and jog feed in degrees). They drive the revolute joints
-`a-axis` and `b-axis` of the 5-axis model (`optimill_f20_5axis_cpl.sc`); a model without
+`a-axis` and `b-axis` of the 5-axis model (`_optimill_bf20_5axis_cpl.sc`); a model without
 them is a 3-axis machine: A and B are dimmed and A/B words in a program are an error.
 Their limits come from the joints (A ±120°, B endless). HOME turns A and B to 0;
 Go to Work Origin leaves them. G54 has A and B too (`g54_a_deg`, `g54_b_deg`).
@@ -241,11 +257,14 @@ buttons or the probing cycles); the default work zero is the top centre of the w
 piece (100 × 90 × 80 mm) with T120, machine X239.2 Y101.062 Z−230.216.
 
 **Machine model:** `[machine] model` in the settings file names the SolidCraft
-design in the work folder: `optimill_f20_cpl.sc` (Optimill BF20, 3 axis) or
-`optimill_f20_5axis_cpl.sc` (with the A/B trunnion table, 5 axis). The small test
-machine `machine_cad\cnc_cpl\cnc_cpl.sc` (X 0..100, Y 0..80, Z −100..0, G54
-X48 Y24.877 Z−36) can be used by copying it with its linked part files into the app
-folder. The GUI reads the travel from the slider limits of the `x-axis`, `y-axis`
+design, relative to the settings file's folder: `_optimill_bf20_3axis_cpl.sc`
+(Optimill BF20, 3 axis) or `_optimill_bf20_5axis_cpl.sc` (with the A/B trunnion
+table, 5 axis) in `nc_machines\optimill_bf20\`. Both use the same light part files in
+that folder (linked, rigid). Without a `model` line `_<machine>_<config>_cpl.sc` is
+used. The small test machine `machine_cad\cnc_cpl\cnc_cpl.sc` (X 0..100, Y 0..80,
+Z −100..0, G54 X48 Y24.877 Z−36) can be used as a machine of its own: copy it with
+its linked part files into `nc_machines\cnc_cpl\` and add a `cnc_settings_3axis.ini`
+with `model = cnc_cpl.sc`. The GUI reads the travel from the slider limits of the `x-axis`, `y-axis`
 and `z-axis` joints when it connects (Setup page, "Travel"). While the machine is
 idle or in Feedhold the GUI reads the joints back five times a second, so the DRO
 follows axes you drag with the mouse in SolidCraft. After a drag in Feedhold, Cycle
@@ -257,9 +276,12 @@ feed used until a program sets F (250 mm/min), the home position (machine
 X, Y and Z in mm; default 0, 0, 0), the G54 work offset and the model.
 It is read when the GUI starts.
 
-**Tool change:** tools are bodies named `T<number>` in the model (now `T120`,
-Ø12 × 72 mm with 30 mm stick-out, and `T60`, Ø6 × 57 mm with 25 mm stick-out, sizes
-from `nc_tools\`), each fixed rigidly to the spindle. `T60 M6` first rapids Z up to
+**Tool change:** tools are bodies named `T<number>` in the model, each fixed rigidly to
+the spindle by a joint "tool-holder T<number>". Since 1.6.2 every tool is a file of its
+own, `nc_tools\T<number>.sc` (T40, T60, T95, T99, T120), linked into the machine models,
+so all machines use the same tools. A tool file's origin is the gauge line (the spindle
+nose) on the tool axis, Z up: the holder (Ø32 × 45 mm) from Z−45 to Z0, the cutter
+below it. A machine model places each tool with its origin on the spindle nose. `T60 M6` first rapids Z up to
 the home Z (the tool change height), then shows `T60` and hides every other tool;
 `T0 M6` empties the spindle. A T number that has no body in the model stops the
 program before it starts. There is no tool length compensation yet: Z is the
@@ -267,13 +289,14 @@ spindle position, so a shorter tool's tip is higher. `3axis_tool_change.nc` is a
 program (square with T120, circle with T60, back to T120).
 
 **New tool in CAD:** on F4, a tool that has a file in `nc_tools\` but no body yet
-(not yellow) can be built with **Create selected tool in CAD**. Z first goes to 0 (the
-pose the tools were built in); then the GUI copies the holder (Ø32 × 45 mm) and the
-spindle position from an existing tool's "T<n> holder" feature and adds a component
-`T<n>`: the holder and a cutter cylinder (Ø = FluteDiameter, length = FreeLength,
-else CuttingLength) as one body, a rigid joint "tool-holder T<n>" to the spindle,
-hidden. It is one step in SolidCraft (all or nothing). Save the model in SolidCraft
-to keep the new tool.
+(not yellow) can be added with **Create selected tool in CAD**. The GUI writes
+`nc_tools\T<n>.sc` unless it exists: the holder of an existing tool file (Ø32 × 45 mm)
+and a cutter cylinder (Ø = FluteDiameter, length = FreeLength, else CuttingLength) as
+one body `T<n>`. It then links that file into the model where an existing tool sits,
+with a rigid joint "tool-holder T<n>" to the spindle, hidden, as one step in SolidCraft
+(all or nothing). Save the model in SolidCraft to keep the new tool; the tool file can
+be linked into the other machines too. In an older model whose tools are built in it
+(no tool files), Z first goes to 0 and the tool is built in the model as before.
 
 **Probing:** `T99` in the model is a 3D touch probe (ball Ø4 mm on a Ø3 stylus,
 tip 30 mm below the spindle like T120, data in `nc_tools\T99 (3D-Taster 4,00 mm).tol`).
@@ -305,9 +328,11 @@ probe signal.
 radius 10 mm, 4 clockwise turns, 2 mm down per turn (8 mm), F800; then back to
 the centre and up to the starting height (incremental G91 program).
 
-When no SolidCraft is running, **Start / Connect** runs `start_solidcraft.bat`
-(next to the program) with the control port as its argument. The SolidCraft path
-is set in that batch file, so it can be adapted per PC without rebuilding.
+When no SolidCraft is running, **Start / Connect** starts `solidcraft.exe
+--control <port> <model>` directly (no batch file, so no Windows security prompt).
+Only when no `solidcraft.exe` is found it runs `start_solidcraft.bat` as before.
+While it waits for its SolidCraft it also takes any other SolidCraft that answers
+(e.g. one started by double-clicking `start_solidcraft.bat`).
 
 **Link to SolidCraft:** checked every 2 s; the top bar shows OFFLINE, STARTING n s,
 LOADING n s (SolidCraft answers but the model is not loaded yet), ON :port or

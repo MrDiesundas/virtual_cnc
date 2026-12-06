@@ -1,6 +1,6 @@
 %
 (5axis_wave_groove.nc - simultaneous 5-axis: X, Y, Z, A and B move in every block)
-(Model: cad\optimill_f20_5axis_cpl.sc, work_piece_2 with the R8 fillet on the)
+(Model: nc_machines\optimill_bf20\_optimill_bf20_5axis_cpl.sc, work_piece_2 with the R8 fillet on the)
 (outer top edge of its flange. A 4 mm ball end mill engraves a groove 0.5 mm deep)
 (into the fillet, once round the part, waving up and down the fillet 4 times: the)
 (surface normal swings between 20 and 60 deg from the part axis.)
@@ -14,7 +14,7 @@
 (Work zero G54 = crossing of the A and B axes, with T40 in the spindle:)
 (  machine X351.696 Y74.068 Z-215.216, set by the G10 line below)
 (  T40 sticks out 40 mm, 10 mm more than T120: for T120 the same zero is Z-225.216)
-(Needs the 5-axis model optimill_f20_5axis_cpl.sc open in SolidCraft.)
+(Needs the 5-axis model _optimill_bf20_5axis_cpl.sc open in SolidCraft.)
 (Ranges: X-20.5..13.5 Y16.9..32.6 Z67.3..74.0 A-61.3..-24.6 B23.6..383.6)
 G90 G21 G17 G94
 G10 L2 P1 X351.696 Y74.068 Z-215.216 A0 B0  (G54 = A/B pivot, T40 length)

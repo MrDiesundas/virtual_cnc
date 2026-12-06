@@ -1,5 +1,5 @@
 # Fill <Target>\defaults\ with the files a release ships: everything in app_virtual_cnc
-# (both settings files, both models, start script, nc_programms, nc_tools) except
+# (nc_machines with models and settings, start script, nc_programms, nc_tools) except
 # SolidCraft locks, logs, backups and temporary files.
 # The app copies them from there into its work folder at its start (see
 # src\virtual_cnc\user_files.py); the files in <Target> itself are never touched here.

@@ -26,12 +26,17 @@ new release, and then the same rules apply.
 
 from __future__ import annotations
 
+import configparser
 import hashlib
 import json
 import os
 import shutil
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .app_paths import DEFAULT_MACHINE, MACHINES_FOLDER_NAME
+from .ini_file import set_ini_value
 
 MANIFEST_NAME = "defaults_installed.json"
 APP_CONFIG_NAME = "cnc_control.ini"
@@ -103,6 +108,67 @@ def migrate_old_settings(work_dir: Path) -> str:
     except OSError as exc:
         return f"could not rename {old.name} to {new.name}: {exc.strerror or exc}"
     return f"{old.name} renamed to {new.name}"
+
+
+# Up to 1.6.1 the settings lay in the work folder itself and named these models there.
+EARLIER_MODELS = {"optimill_f20_cpl.sc": "3axis", "optimill_f20_5axis_cpl.sc": "5axis"}
+
+
+def moved_model(model: str, work_dir: Path, folder: Path) -> str:
+    """[machine] model of a settings file moved from work_dir into folder: the Optimill
+    models of 1.6.1 and before become the light models of the folder, a model of the
+    user's own keeps pointing at the same file (relative to the new place)."""
+    model = model.strip()
+    if not model or Path(model).is_absolute():
+        return model
+    name = Path(model).name
+    if name in EARLIER_MODELS:
+        return f"_{DEFAULT_MACHINE}_{EARLIER_MODELS[name]}_cpl.sc"
+    target = (work_dir / model).resolve()
+    if target.parent == folder.resolve():
+        return name  # already in the machine folder (1.6.2 test versions)
+    return Path(os.path.relpath(target, folder.resolve())).as_posix()
+
+
+def migrate_settings_to_machine(work_dir: Path, manifest: dict[str, dict[str, str | None]],
+                                stamp: str, shipped: set[str] | dict[str, Path]) -> list[str]:
+    """cnc_settings_3axis.ini / cnc_settings_5axis.ini of 1.6.1 and before (in the work
+    folder itself) move to nc_machines\\<default machine>\\, once. A file the user never
+    changed goes to backup\\<stamp>\\ (the new default replaces it); a changed one keeps
+    its G54, home and feeds there, with its model line adapted. Only when the defaults
+    (shipped: their names) have that file in the machine folder. Returns notes."""
+    notes: list[str] = []
+    folder = work_dir / MACHINES_FOLDER_NAME / DEFAULT_MACHINE
+    for old_name in SETTINGS_NAMES:
+        old, new = work_dir / old_name, folder / old_name
+        if f"{MACHINES_FOLDER_NAME}/{DEFAULT_MACHINE}/{old_name}" not in shipped:
+            continue
+        if not old.is_file() or new.exists():
+            continue
+        entry = manifest.pop(old_name, None) or {}
+        try:
+            if entry.get("installed") and file_hash(old) == entry["installed"]:
+                saved = work_dir / BACKUP_FOLDER_NAME / stamp / old_name
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(old), str(saved))
+                continue  # unchanged default: the new default takes its place
+            folder.mkdir(parents=True, exist_ok=True)
+            os.replace(old, new)
+        except OSError as exc:
+            notes.append(f"could not move {old_name} to {folder}: {exc.strerror or exc}")
+            continue
+        parser = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))
+        try:
+            with new.open(encoding="utf-8-sig") as file:
+                parser.read_file(file)
+            model = parser.get("machine", "model", fallback="")
+            changed = moved_model(model, work_dir, folder)
+            if changed != model.strip():
+                set_ini_value(new, "machine", "model", changed)
+        except (OSError, configparser.Error) as exc:
+            notes.append(f"{old_name}: model line not adapted ({exc})")
+        notes.append(f"your {old_name} moved to {MACHINES_FOLDER_NAME}\\{DEFAULT_MACHINE}\\")
+    return notes
 
 
 def folder_is_empty(folder: Path) -> bool:
@@ -177,10 +243,12 @@ def sync_defaults(data_dir: Path, defaults_dir: Path | None = None,
     note = migrate_old_settings(data_dir)
     if note:
         report.notes.append(note)
-    if not sources:
-        return report  # development folder or an old release: nothing to do
     manifest_path = data_dir / MANIFEST_NAME
     manifest = read_manifest(manifest_path)
+    report.notes.extend(migrate_settings_to_machine(
+        data_dir, manifest, time.strftime("%Y-%m-%d_%H%M%S") + "_settings_moved", sources))
+    if not sources:
+        return report  # development folder or an old release: nothing to do
     for name, source in sorted(sources.items()):
         target = data_dir / name
         try:

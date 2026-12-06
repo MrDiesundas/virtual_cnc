@@ -4,6 +4,67 @@ Virtual CNC Control: a MASSO G3 style control screen that drives the Optimill BF
 model in SolidCraft. The version and release date are shown in the window title and
 on the F1 SETUP page.
 
+## 1.6.2 (2026-12-06)
+
+### Light machine models (much faster, also on laptops)
+- New models in `nc_machines\optimill_bf20\` (work folder and `defaults\`; one
+  subfolder per machine, ready for more machines), rebuilt from simple
+  SolidCraft solids instead of the imported meshes: `_optimill_bf20_3axis_cpl.sc`
+  (3 axis) and `_optimill_bf20_5axis_cpl.sc` (with the A/B trunnion and work_piece_2).
+  Both use the same part files (`y_bed_light.sc`, `y_sled_light.sc`,
+  `x_sled_light.sc`, `z_bed_light.sc`, `z_sled_light.sc`, `spindle_light.sc`) and
+  `work_piece_2.step`; keep the folder together. Moving an axis is about 20 times
+  faster, and the release is much smaller (2 MB of models instead of 105 MB).
+- Same joints, travel, tools and machine coordinates as before: G54, home and the
+  example programs are unchanged.
+- The old mesh models `optimill_f20_cpl.sc` and `optimill_f20_5axis_cpl.sc` are no
+  longer shipped (your copies in the work folder stay).
+
+### Machines in nc_machines, ready for more
+- Each machine has its folder `nc_machines\<machine>\` with its models and one
+  settings file per configuration: `nc_machines\optimill_bf20\cnc_settings_3axis.ini`
+  and `cnc_settings_5axis.ini`. `[machine] model` is relative to that folder
+  (`model = _optimill_bf20_3axis_cpl.sc`).
+- F1 SETUP **Machine** shows a button for every settings file in `nc_machines\`
+  ("optimill_bf20 / 3 axis", "optimill_bf20 / 5 axis"). A new machine is a new folder
+  with a settings file and its model. `cnc_control.ini` stores `[machine] name` and
+  `config` (a `type` line of 1.6.1 is still understood).
+- Your settings move along at the first start: `cnc_settings_3axis.ini` and
+  `cnc_settings_5axis.ini` of the work folder go to `nc_machines\optimill_bf20\`. If
+  you changed them (e.g. your G54), your values are kept and the model line switches to
+  the light model (a model of your own keeps pointing at its file); unchanged ones go
+  to `backup\` and the new defaults take their place.
+
+### Tools as files of their own, for all machines
+- Every tool is a file in `nc_tools\`: `T40.sc`, `T60.sc`, `T95.sc`, `T99.sc`,
+  `T120.sc`, next to the tool data (`*.tol`). The machine models link them
+  (`../../nc_tools/T<n>.sc`), so every machine uses the same tools. A tool file's origin
+  is the gauge line (spindle nose) on the tool axis.
+- F4 **Create selected tool in CAD** writes `nc_tools\T<n>.sc` from the tool data
+  (unless it exists) and links it into the model at the spindle; Z no longer has to go
+  to 0 first. Older models with built-in tools work as before.
+
+## 1.6.1 (2026-12-06)
+
+### Starting SolidCraft
+- **Start / Connect SolidCraft** starts `solidcraft.exe` directly, without
+  `start_solidcraft.bat`, so no Windows security question can stop it. The path
+  comes from `[solidcraft] exe = <path>` in `cnc_control.ini` (work folder), else
+  from the `SOLIDCRAFT_EXE` line of `start_solidcraft.bat`, else from the usual
+  install folders. F1 SETUP shows which `solidcraft.exe` is used. The batch file is
+  used only when no `solidcraft.exe` is found; double-clicking it still works.
+- While the control waits for the SolidCraft it started, it also connects to any
+  other SolidCraft that answers (e.g. one started by hand), instead of waiting until
+  its time runs out.
+- Fixed: on some PCs **Start / Connect** hung at "Looking for a running SolidCraft"
+  and did nothing. The check whether SolidCraft runs no longer uses the Windows
+  `tasklist` command, and an error while connecting no longer leaves the control
+  stuck: it is shown on the note line and written to `cnc_control.log`.
+- Since 1.6.0 (rebuilt): the control does not start a second SolidCraft while one
+  is running but busy, and switching 3 axis / 5 axis restarts the exe cleanly
+  ("Failed to remove temporary directory" fixed).
+- `cnc_control.log` records more of the connection steps.
+
 ## 1.6.0 (2026-12-05)
 
 ### Your files in a fixed work folder, safe from upgrades

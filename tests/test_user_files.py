@@ -9,7 +9,8 @@ from unittest import mock
 from virtual_cnc import app_paths
 from virtual_cnc.user_files import (MANIFEST_NAME, copy_earlier_files, default_sources,
                                     differing_defaults, earlier_app_dir, earlier_files, folder_is_empty, lock_file,
-                                    refresh_defaults, restore_defaults, sync_defaults)
+                                    file_hash, migrate_settings_to_machine, refresh_defaults,
+                                    restore_defaults, sync_defaults)
 
 
 class SyncDefaultsTests(unittest.TestCase):
@@ -209,12 +210,98 @@ class RestoreTests(unittest.TestCase):
 class AppConfigTests(unittest.TestCase):
     def test_reads_machine_and_screen(self) -> None:
         config = Path(tempfile.mkdtemp()) / "cnc_control.ini"
-        self.assertEqual(app_paths.read_app_config(config), ("3axis", ""))
+        self.assertEqual(app_paths.read_app_config(config), ("optimill_bf20", "3axis", ""))
+        # 1.6.1 and before: only type
         config.write_text("[machine]\ntype = 5AXIS\n[screen]\norientation = landscape\n",
                           encoding="utf-8")
-        self.assertEqual(app_paths.read_app_config(config), ("5axis", "landscape"))
-        config.write_text("[machine]\ntype = 4axis\n", encoding="utf-8")
-        self.assertEqual(app_paths.read_app_config(config)[0], "3axis")
+        self.assertEqual(app_paths.read_app_config(config), ("optimill_bf20", "5axis", "landscape"))
+        config.write_text("[machine]\nname = my_mill\nconfig = 4axis\ntype = 5axis\n", encoding="utf-8")
+        self.assertEqual(app_paths.read_app_config(config), ("my_mill", "4axis", ""))
+        config.write_text("[machine]\nname = ..\\x\nconfig = a/b\n", encoding="utf-8")
+        self.assertEqual(app_paths.read_app_config(config), ("optimill_bf20", "3axis", ""))
+
+    def test_machine_choices(self) -> None:
+        machines = Path(tempfile.mkdtemp()) / "nc_machines"
+        for name in ("optimill_bf20/cnc_settings_5axis.ini", "optimill_bf20/cnc_settings_3axis.ini",
+                     "my_mill/cnc_settings_4axis.ini", "my_mill/notes.ini", "cnc_settings_x.ini"):
+            (machines / name).parent.mkdir(parents=True, exist_ok=True)
+            (machines / name).write_text("", encoding="utf-8")
+        self.assertEqual(app_paths.machine_choices(machines),
+                         [("my_mill", "4axis"), ("optimill_bf20", "3axis"), ("optimill_bf20", "5axis")])
+        self.assertEqual(app_paths.machine_choices(machines / "missing"), [])
+
+
+SHIPPED = {"nc_machines/optimill_bf20/cnc_settings_3axis.ini",
+           "nc_machines/optimill_bf20/cnc_settings_5axis.ini"}
+
+
+class SettingsMoveTests(unittest.TestCase):
+    """1.6.1 and before kept the settings in the work folder itself."""
+
+    def setUp(self) -> None:
+        self.work = Path(tempfile.mkdtemp()) / "VirtualCNC"
+        self.work.mkdir()
+        self.folder = self.work / "nc_machines" / "optimill_bf20"
+
+    def settings(self, name: str, model: str, g54: str = "1.0") -> Path:
+        path = self.work / name
+        path.write_text(f"[work_offset]\ng54_x_mm = {g54}\n\n[machine]\nmodel = {model}\n",
+                        encoding="utf-8")
+        return path
+
+    def test_changed_settings_move_with_the_light_model(self) -> None:
+        self.settings("cnc_settings_3axis.ini", "optimill_f20_cpl.sc", "239.5")
+        self.settings("cnc_settings_5axis.ini", "optimill_f20_5axis_cpl.sc")
+        notes = migrate_settings_to_machine(self.work, {}, "x", SHIPPED)
+        self.assertEqual(len(notes), 2)
+        self.assertFalse((self.work / "cnc_settings_3axis.ini").exists())
+        text = (self.folder / "cnc_settings_3axis.ini").read_text(encoding="utf-8")
+        self.assertIn("g54_x_mm = 239.5", text)
+        self.assertIn("model = _optimill_bf20_3axis_cpl.sc", text)
+        self.assertIn("model = _optimill_bf20_5axis_cpl.sc",
+                      (self.folder / "cnc_settings_5axis.ini").read_text(encoding="utf-8"))
+
+    def test_own_models_keep_their_file(self) -> None:
+        self.settings("cnc_settings_3axis.ini", "machine_cad/cnc_cpl.sc")
+        self.settings("cnc_settings_5axis.ini", r"C:\machines\m.sc")
+        migrate_settings_to_machine(self.work, {}, "x", SHIPPED)
+        self.assertIn("model = ../../machine_cad/cnc_cpl.sc",
+                      (self.folder / "cnc_settings_3axis.ini").read_text(encoding="utf-8"))
+        self.assertIn(r"model = C:\machines\m.sc",
+                      (self.folder / "cnc_settings_5axis.ini").read_text(encoding="utf-8"))
+
+    def test_unchanged_settings_make_room_for_the_new_default(self) -> None:
+        path = self.settings("cnc_settings_3axis.ini", "optimill_f20_cpl.sc")
+        manifest = {"cnc_settings_3axis.ini": {"installed": file_hash(path), "seen": "x"}}
+        self.assertEqual(migrate_settings_to_machine(self.work, manifest, "stamp", SHIPPED), [])
+        self.assertEqual(manifest, {})
+        self.assertFalse(path.exists())
+        self.assertFalse((self.folder / "cnc_settings_3axis.ini").exists())
+        self.assertTrue((self.work / "backup" / "stamp" / "cnc_settings_3axis.ini").is_file())
+
+    def test_not_moved_while_the_defaults_keep_them_in_the_work_folder(self) -> None:
+        self.settings("cnc_settings_3axis.ini", "optimill_f20_cpl.sc")
+        self.assertEqual(migrate_settings_to_machine(self.work, {}, "x", {"cnc_settings_3axis.ini"}), [])
+        self.assertTrue((self.work / "cnc_settings_3axis.ini").is_file())
+
+    def test_moved_once_only(self) -> None:
+        self.folder.mkdir(parents=True)
+        (self.folder / "cnc_settings_3axis.ini").write_text("new\n", encoding="utf-8")
+        self.settings("cnc_settings_3axis.ini", "optimill_f20_cpl.sc")
+        self.assertEqual(migrate_settings_to_machine(self.work, {}, "x", SHIPPED), [])
+        self.assertEqual((self.folder / "cnc_settings_3axis.ini").read_text(encoding="utf-8"), "new\n")
+
+    def test_sync_moves_then_brings_the_defaults(self) -> None:
+        defaults = Path(tempfile.mkdtemp())
+        (defaults / "nc_machines" / "optimill_bf20").mkdir(parents=True)
+        (defaults / "nc_machines" / "optimill_bf20" / "cnc_settings_3axis.ini").write_text(
+            "[machine]\nmodel = _optimill_bf20_3axis_cpl.sc\n", encoding="utf-8")
+        self.settings("cnc_settings_3axis.ini", "optimill_f20_cpl.sc", "239.5")
+        report = sync_defaults(self.work, defaults)
+        name = "nc_machines/optimill_bf20/cnc_settings_3axis.ini"
+        self.assertIn(name, report.differs)  # the user's moved file is kept
+        self.assertTrue(any("moved" in note for note in report.notes))
+        self.assertIn("239.5", (self.work / name).read_text(encoding="utf-8"))
 
 
 class EarlierVersionTests(unittest.TestCase):
