@@ -7,6 +7,9 @@ from virtual_cnc.cnc_settings import (
     default_model,
     load_settings,
     save_machine,
+    save_active_offset,
+    save_home,
+    save_offset_name,
     save_orientation,
     save_work_offset,
     set_ini_value,
@@ -119,6 +122,32 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(load_settings(path).work_offset, (0, 0, 10, 0, 0))
         save_work_offset(path, (0, 0, 10, -50, 120))
         self.assertEqual(load_settings(path).work_offset, (0, 0, 10, -50, 120))
+
+    def test_g55_to_g59_and_the_active_offset(self) -> None:
+        path = write_settings("[work_offset]\ng54_x_mm = 5\n")
+        settings = load_settings(path)
+        self.assertEqual(settings.active_offset, 0)
+        self.assertEqual(settings.work_offsets[1:], [(0, 0, 0, 0, 0)] * 5)
+        save_work_offset(path, (1, 2, 3), 2)  # G56
+        save_active_offset(path, 2)
+        settings = load_settings(path)
+        self.assertEqual(settings.active_offset, 2)
+        self.assertEqual(settings.work_offsets[0], (5, 0, 0, 0, 0))
+        self.assertEqual(settings.work_offsets[2], (1, 2, 3, 0, 0))
+        self.assertIn("active = G56", path.read_text(encoding="utf-8"))
+        with self.assertRaisesRegex(ValueError, "G54 to G59"):
+            load_settings(write_settings("[work_offset]\nactive = G60\n"))
+
+    def test_offset_names_and_home(self) -> None:
+        path = write_settings("[home]\n# top\nz_mm = 0\n")
+        save_offset_name(path, 1, "  Vise   2 ")
+        save_home(path, (10, 20, -5))
+        settings = load_settings(path)
+        self.assertEqual(settings.offset_names, ("", "Vise 2", "", "", "", ""))
+        self.assertEqual((settings.home_x, settings.home_y, settings.home_z), (10, 20, -5))
+        self.assertIn("# top", path.read_text(encoding="utf-8"))
+        with self.assertRaises(ValueError):
+            save_offset_name(path, 0, "a # b")
 
     def test_model(self) -> None:
         self.assertEqual(load_settings(write_settings("[home]\nx_mm = 1\n")).model, "cnc_cpl.sc")

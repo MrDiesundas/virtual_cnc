@@ -26,8 +26,21 @@ def default_model(machine: str, config: str) -> str:
 def choice_text(machine: str, config: str) -> str:
     """F1 button text of a machine configuration."""
     return f"{machine}\n{CONFIG_NAMES.get(config, config)}"
-# [work_offset] keys of X, Y, Z (mm) and A, B (degrees)
-WORK_OFFSET_KEYS = ("g54_x_mm", "g54_y_mm", "g54_z_mm", "g54_a_deg", "g54_b_deg")
+
+
+# [work_offset] keys of X, Y, Z (mm) and A, B (degrees) of G54 .. G59, and the active one
+WORK_OFFSET_NAMES = ("G54", "G55", "G56", "G57", "G58", "G59")
+AXIS_KEYS = ("x_mm", "y_mm", "z_mm", "a_deg", "b_deg")
+
+
+def work_offset_keys(index: int) -> tuple[str, ...]:
+    """[work_offset] keys of G54 (index 0) .. G59 (index 5)."""
+    prefix = WORK_OFFSET_NAMES[index].lower()
+    return tuple(f"{prefix}_{key}" for key in AXIS_KEYS)
+
+
+WORK_OFFSET_KEYS = work_offset_keys(0)
+NO_OFFSET = (0.0, 0.0, 0.0, 0.0, 0.0)
 # Screen layout: "side" = narrow panel next to the SolidCraft window (full height),
 # "landscape" = 1024 x 768 like a MASSO G3. "portrait" (the old touch layout) reads as side.
 ORIENTATIONS = ("side", "landscape")
@@ -55,11 +68,20 @@ class CncSettings:
     model: str = DEFAULT_MODEL  # SolidCraft design, relative to the settings file ([machine] model)
     g54_a: float = 0.0  # rotary axes A and B, degrees
     g54_b: float = 0.0
+    # G55 .. G59 like G54, and the active work offset (0 .. 5 = G54 .. G59)
+    other_offsets: tuple[tuple[float, ...], ...] = (NO_OFFSET,) * 5
+    active_offset: int = 0
+    offset_names: tuple[str, ...] = ("",) * 6  # Work Offset Name of G54 .. G59 (F4)
 
     @property
     def work_offset(self) -> tuple[float, float, float, float, float]:
         """G54 of X, Y, Z (mm), A, B (degrees)."""
         return (self.g54_x, self.g54_y, self.g54_z, self.g54_a, self.g54_b)
+
+    @property
+    def work_offsets(self) -> list[tuple[float, ...]]:
+        """G54 .. G59."""
+        return [self.work_offset, *self.other_offsets]
 
 
 def load_settings(
@@ -104,11 +126,18 @@ def load_settings(
     if orientation not in ORIENTATIONS:
         raise ValueError(f"[screen] orientation in {path.name} must be side or landscape.")
     offset = tuple(number("work_offset", key, 0.0) for key in WORK_OFFSET_KEYS)
+    others = tuple(tuple(number("work_offset", key, 0.0) for key in work_offset_keys(index))
+                   for index in range(1, len(WORK_OFFSET_NAMES)))
+    names = tuple(parser.get("work_offset", f"{name.lower()}_name", fallback="").strip()
+                  for name in WORK_OFFSET_NAMES)
+    active_name = parser.get("work_offset", "active", fallback="G54").strip().upper()
+    if active_name not in WORK_OFFSET_NAMES:
+        raise ValueError(f"[work_offset] active in {path.name} must be one of G54 to G59.")
     model = parser.get("machine", "model", fallback=default_model).strip()
     if not model.lower().endswith(".sc"):
         raise ValueError(f"[machine] model in {path.name} must be a SolidCraft .sc file.")
     return CncSettings(rapid, feed, home_x, home_y, home_z, orientation, *offset[:3], model,
-                       *offset[3:])
+                       *offset[3:], others, WORK_OFFSET_NAMES.index(active_name), names)
 
 
 def save_orientation(path: Path, orientation: str) -> None:
@@ -131,9 +160,30 @@ def save_machine(path: Path, machine: str, config: str) -> None:
     set_ini_value(path, "machine", "type", config, "Read by version 1.6.1 and before.")
 
 
-def save_work_offset(path: Path, offset: tuple[float, ...]) -> None:
-    """Write the G54 work offset (machine X, Y, Z of the work zero, and A, B if given)
-    into the settings file."""
-    for key, value in zip(WORK_OFFSET_KEYS, offset):
+def save_work_offset(path: Path, offset: tuple[float, ...], index: int = 0) -> None:
+    """Write a work offset (G54 .. G59 for index 0 .. 5: machine X, Y, Z of the work
+    zero, and A, B if given) into the settings file."""
+    for key, value in zip(work_offset_keys(index), offset):
         set_ini_value(path, "work_offset", key, f"{value:.4f}",
-                      "G54 work offset: machine position of the work zero in mm (Axis Zero).")
+                      "Work offsets G54 .. G59: machine position of the work zero in mm.")
+
+
+def save_active_offset(path: Path, index: int) -> None:
+    """Write the active work offset (G54 .. G59) into the settings file."""
+    set_ini_value(path, "work_offset", "active", WORK_OFFSET_NAMES[index],
+                  "Work offsets G54 .. G59: machine position of the work zero in mm.")
+
+
+def save_offset_name(path: Path, index: int, name: str) -> None:
+    """Write the Work Offset Name of G54 .. G59 (index 0 .. 5) into the settings file."""
+    text = " ".join(name.split())  # one line
+    if any(char in text for char in "#;"):
+        raise ValueError("a work offset name cannot contain # or ;")
+    set_ini_value(path, "work_offset", f"{WORK_OFFSET_NAMES[index].lower()}_name", text,
+                  "Work offsets G54 .. G59: machine position of the work zero in mm.")
+
+
+def save_home(path: Path, home: tuple[float, float, float]) -> None:
+    """Write the home position (machine X, Y, Z in mm) into the settings file."""
+    for key, value in zip(("x_mm", "y_mm", "z_mm"), home):
+        set_ini_value(path, "home", key, f"{value:.4f}", "Home position: machine coordinates in mm.")

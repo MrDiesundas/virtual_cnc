@@ -25,16 +25,19 @@ Supported:
         together with X/Y/Z; with X/Y/Z the feed is the speed along the X/Y/Z path and
         A/B follow in step, a move of A/B alone runs at F degrees per minute (G0: at
         the rapid feed in degrees per minute). Not in G2/G3 arcs or G38 probe moves.
-    G10 L2 P1  set the G54 work offset: X/Y/Z (and A/B) give the machine position of
-        the work zero (absolute, in program units); axes not given keep their offset.
-        Needs the caller's work_offset. The following blocks use the new zero.
+    G54 .. G59  select work offset 1 .. 6 (machine position of the work zero); the
+        following blocks are in its coordinates. Needs the caller's work_offsets.
+    G10 L2 P1 .. P6  set work offset G54 .. G59 (P0: the active one): X/Y/Z (and A/B)
+        give the machine position of the work zero (absolute, in program units); axes
+        not given keep their offset. When it is the active offset, the following blocks
+        use the new zero.
     G4  dwell (P = seconds)     G20 / G21  inch / millimetre units
     G90 / G91  absolute / incremental distance mode
     G94 feed per minute (the only feed mode)
-    G17 G40 G49 G54 G61 G64 G80  accepted as no-ops (common program preamble; G17 = XY
+    G17 G40 G49 G61 G64 G80  accepted as no-ops (common program preamble; G17 = XY
         plane, the only plane this machine has)
     M2 / M30  program end       M3 M4 M5 M7 M8 M9  accepted, no spindle/coolant
-    T  select a tool (whole number), M6  change to the selected tool: Z first goes
+    T  select a tool (T1 .. T100, as on the MASSO), M6  change to the selected tool: Z first goes
         up to the tool change height (rapid), then the tool is swapped. T0 M6 empties
         the spindle. T and M6 may share a block or the T may come earlier.
     S  spindle speed (rpm), M3 / M4 / M5 spindle CW / CCW / stop, M7 / M8 coolant on,
@@ -53,10 +56,13 @@ from dataclasses import dataclass
 MM_PER_INCH = 25.4
 RAPID_FEED_MM_PER_MIN = 5000.0  # used when the caller gives no rapid feed
 
-NO_OP_G_CODES = {17.0, 40.0, 49.0, 54.0, 61.0, 64.0, 80.0, 94.0}
+NO_OP_G_CODES = {17.0, 40.0, 49.0, 61.0, 64.0, 80.0, 94.0}
+WORK_OFFSET_CODES = (54.0, 55.0, 56.0, 57.0, 58.0, 59.0)  # work offset 1 .. 6
+WORK_OFFSET_NAMES = tuple(f"G{int(code)}" for code in WORK_OFFSET_CODES)
 NO_OP_M_CODES = {3, 4, 5, 7, 8, 9}
 IGNORED_WORDS = {"N"}
 AXES = ("X", "Y", "Z")  # linear axes, mm
+MAX_TOOL = 100  # tool numbers T1 .. T100 as on the MASSO; T0 = no tool
 ROTARY_AXES = ("A", "B")  # rotary axes, degrees; a position has them as values 4 and 5
 ALL_AXES = AXES + ROTARY_AXES
 OTHER_AXES = set("CUVW")
@@ -201,12 +207,21 @@ class ToolChange:
 
 @dataclass(frozen=True)
 class SetWorkOffset:
-    """G10 L2 P1: the G54 work offset (machine position of the work zero) changes."""
+    """G10 L2 P: a work offset (machine position of the work zero) changes."""
     line: int
     offset: tuple[float, ...]  # one value per axis of the position, machine mm / degrees
+    index: int = 0  # 0 .. 5 = G54 .. G59
 
 
-Step = Move | Probe | Arc | Dwell | ToolChange | SetWorkOffset
+@dataclass(frozen=True)
+class SelectWorkOffset:
+    """G54 .. G59: the following blocks are in this work offset's coordinates."""
+    line: int
+    index: int  # 0 .. 5 = G54 .. G59
+    offset: tuple[float, ...]  # its value, machine mm / degrees
+
+
+Step = Move | Probe | Arc | Dwell | ToolChange | SetWorkOffset | SelectWorkOffset
 
 
 @dataclass(frozen=True)
@@ -221,6 +236,7 @@ class ModalState:
     spindle: str  # "CW", "CCW" or "STOP"
     coolant: bool
     tool: int | None  # tool in the spindle (after M6); None = unknown
+    work_offset: int = 0  # active work offset, 0 .. 5 = G54 .. G59
 
     def g_codes(self) -> list[str]:
         """The active modal G codes as labels, like a control's status line."""
@@ -232,6 +248,7 @@ class ModalState:
             "G94 Units/Min",
             "G20 Inch" if self.inch else "G21 Metric",
             "G40 No Cutter Comp",
+            f"{WORK_OFFSET_NAMES[self.work_offset]} Work Offset",
         ]
         return codes
 Position = tuple[float, ...]  # one value per axis in AXES, mm
@@ -287,6 +304,8 @@ def compile_program(
     first_line: int = 1,
     initial_state: ModalState | None = None,
     work_offset: tuple[float, ...] | None = None,
+    work_offsets: list[tuple[float, ...]] | None = None,
+    active_offset: int = 0,
 ) -> list[Step]:
     """Turn program lines into motion steps, starting from start_position (mm).
 
@@ -294,8 +313,11 @@ def compile_program(
     these axes its (min, max) travel; None for a rotary axis the machine does not have.
     Both are in work coordinates (G54).
 
-    work_offset is the G54 offset (machine position of the work zero, one value per
-    axis) for G10 L2 P1; None: G10 is an error.
+    work_offsets are the six work offsets G54 .. G59 (machine position of the work
+    zero, one value per axis) and active_offset (0 .. 5) the one start_position and
+    limits are in. Without them, work_offset is the active one alone: G10 can only set
+    it, and selecting another offset is an error. With neither, G10 and selecting
+    another offset are errors.
 
     rapid_feed is the G0 speed and default_feed the G1 feed used until the program
     sets F (both mm/min). With no default_feed, a G1 move before any F is an error.
@@ -334,7 +356,24 @@ def compile_program(
     steps: list[Step] = []
     axes = ALL_AXES[:len(position)]
     limits = tuple(limits)
-    offset = tuple(work_offset) if work_offset is not None else None
+    if initial_state is not None:
+        active_offset = initial_state.work_offset
+    offsets: list[tuple[float, ...] | None] = [None] * len(WORK_OFFSET_CODES)
+    if work_offsets is not None:
+        offsets = [tuple(o) for o in work_offsets]
+    elif work_offset is not None:
+        offsets[active_offset] = tuple(work_offset)
+    active = active_offset
+
+    def shift(new: tuple[float, ...]) -> None:
+        """The active offset becomes new: the machine stays where it is, its work
+        coordinates and travel shift."""
+        nonlocal position, limits
+        old = offsets[active]
+        assert old is not None
+        position = tuple(p + o - n for p, o, n in zip(position, old, new))
+        limits = tuple(None if lim is None else (lim[0] + o - n, lim[1] + o - n)
+                       for lim, o, n in zip(limits, old, new))
 
     for line, text in enumerate(lines, start=1):
         if line < first_line:
@@ -358,8 +397,9 @@ def compile_program(
                 raise NcError(line, f"axis {letter} is not available on this machine "
                                     "(the CAD model has no such joint).")
             elif letter == "T":
-                if value < 0 or value != int(value):
-                    raise NcError(line, f"T{value:g} is not a valid tool number.")
+                if value < 0 or value > MAX_TOOL or value != int(value):
+                    raise NcError(line, f"T{value:g} is not a valid tool number (T1 to T{MAX_TOOL}, "
+                                        "T0 = no tool).")
                 if available_tools is not None and int(value) not in available_tools | {0}:
                     known = ", ".join(f"T{t}" for t in sorted(available_tools)) or "none"
                     raise NcError(line, f"tool T{int(value)} is not in the CAD model (tools: {known}).")
@@ -382,6 +422,7 @@ def compile_program(
         probe: bool | None = None  # G38.2 (True: must touch) / G38.3 (False)
         dwell = False
         set_offset = False
+        select: int | None = None  # G54 .. G59
         distance: bool | None = None
         units: float | None = None
         for code in g_codes:
@@ -397,6 +438,10 @@ def compile_program(
                 dwell = True
             elif code == 10.0:
                 set_offset = True
+            elif code in WORK_OFFSET_CODES:
+                if select is not None:
+                    raise NcError(line, "two work offsets (G54 .. G59) in one block.")
+                select = WORK_OFFSET_CODES.index(code)
             elif code in (90.0, 91.0):
                 if distance is not None:
                     raise NcError(line, "G90 and G91 in one block.")
@@ -441,25 +486,34 @@ def compile_program(
                 position = target
             steps.append(ToolChange(line, selected_tool))
             loaded_tool = selected_tool
+        # RS-274/NGC order: coordinate system selection before G10.
+        if select is not None and select != active:
+            chosen = offsets[select]
+            if chosen is None or offsets[active] is None:
+                raise NcError(line, f"{WORK_OFFSET_NAMES[select]} is not available here.")
+            shift(chosen)
+            active = select
+            steps.append(SelectWorkOffset(line, select, chosen))
         if set_offset:
             if block_motion is not None or probe is not None or dwell:
                 raise NcError(line, "G10 cannot share a block with a motion code or G4.")
-            if values.get("L") != 2 or values.get("P") != 1:
-                raise NcError(line, "only G10 L2 P1 (set the G54 work offset) is supported.")
-            if offset is None:
-                raise NcError(line, "G10 is not available here.")
+            number = values.get("P")
+            if values.get("L") != 2 or number not in (0, 1, 2, 3, 4, 5, 6):
+                raise NcError(line, "only G10 L2 P0 .. P6 (set a work offset G54 .. G59) is supported.")
+            target = active if number == 0 else int(number) - 1
+            if offsets[target] is None:
+                raise NcError(line, "G10 is not available here." if offsets[active] is None else
+                              f"G10 L2 P{int(number)}: {WORK_OFFSET_NAMES[target]} is not available here.")
             if "F" in values or "I" in values or "J" in values:
-                raise NcError(line, "G10 L2 P1 takes only axis words.")
-            new_offset = list(offset)
+                raise NcError(line, "G10 L2 takes only axis words.")
+            new_offset = list(offsets[target])
             for index, axis in enumerate(axes):
                 if axis in values:
                     new_offset[index] = values[axis] * (scale if index < 3 else 1.0)
-            # The machine stays where it is; its work coordinates and travel shift.
-            position = tuple(p + o - n for p, o, n in zip(position, offset, new_offset))
-            limits = tuple(None if lim is None else (lim[0] + o - n, lim[1] + o - n)
-                           for lim, o, n in zip(limits, offset, new_offset))
-            offset = tuple(new_offset)
-            steps.append(SetWorkOffset(line, offset))
+            if target == active:
+                shift(tuple(new_offset))
+            offsets[target] = tuple(new_offset)
+            steps.append(SetWorkOffset(line, tuple(new_offset), target))
             values = {}
         elif "L" in values:
             raise NcError(line, "L is only used with G10.")
@@ -578,7 +632,8 @@ def compile_program(
             spindle, coolant = "STOP", False
         if modal_log is not None:
             modal_log[line] = ModalState(
-                motion, absolute, scale != 1.0, feed, spindle_rpm, spindle, coolant, loaded_tool
+                motion, absolute, scale != 1.0, feed, spindle_rpm, spindle, coolant, loaded_tool,
+                active,
             )
         if program_end:
             break

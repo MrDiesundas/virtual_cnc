@@ -29,6 +29,11 @@ class ToolFileTests(unittest.TestCase):
         self.assertEqual(list(load_tool_files(self.folder)), [60])
         self.assertEqual(load_tool_files(self.folder / "missing"), {})
 
+    def test_numbers_outside_t1_to_t100_are_left_out(self) -> None:
+        (self.folder / "T120.tol").write_bytes(SAMPLE.replace("Number=60", "Number=120").encode("cp1252"))
+        (self.folder / "T100.tol").write_bytes(SAMPLE.replace("Number=60", "Number=100").encode("cp1252"))
+        self.assertEqual(list(load_tool_files(self.folder)), [100])
+
 
 if __name__ == "__main__":
     unittest.main()

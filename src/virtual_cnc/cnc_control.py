@@ -25,7 +25,7 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as replace_fields
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Any, Callable
@@ -54,11 +54,15 @@ from .cnc_settings import (
     MACHINE_LIMITS,
     ORIENTATIONS,
     SETTINGS_FILE,
+    WORK_OFFSET_NAMES,
     CncSettings,
     choice_text,
     default_model,
     load_settings,
     save_machine,
+    save_active_offset,
+    save_home,
+    save_offset_name,
     save_orientation,
     save_work_offset,
 )
@@ -71,13 +75,27 @@ from .nc_interpreter import (
     ModalState,
     Move,
     NcError,
+    MAX_TOOL,
     Probe,
+    SelectWorkOffset,
     SetWorkOffset,
     Step,
     ToolChange,
     compile_program,
     is_rotary_only,
 )
+from .probing import (
+    CORNER_KEYS,
+    CORNERS,
+    ProbeSettings,
+    describe,
+    load_probe_settings,
+    offset_from_surface,
+    outside_corner_order,
+    run_cycle,
+    save_probe_settings,
+)
+from .teach import append_line, new_program, substitute_coordinates, taught_line
 from .tool_table import TOOLS_DIR, ToolData, load_tool_files
 from .user_files import (
     SyncReport,
@@ -127,20 +145,26 @@ NO_LIMITS = (-math.inf, math.inf)  # a rotary joint without limits turns endless
 
 def axis_unit(axis: int) -> str:
     return "mm" if axis < len(AXES) else "deg"
-# Tools are bodies named T<number> in the assembly (T120 = tool 120), all fixed to
-# the spindle; a tool change shows the new tool's body and hides the others.
+# Tools are bodies named T<number> in the assembly (T2 = tool 2; T1 .. T100 as on the
+# MASSO), all fixed to the spindle; a tool change shows the new tool's body and hides
+# the others.
 TOOL_BODY_RE = re.compile(r"^T(\d+)$")
 TOOL_CHANGE_TIME_S = 1.0  # pause that stands for the change itself
-# Probe: the body T99 (a 3D touch probe) on the spindle. The design's contact set
-# "probe" (T99 and the work piece) is switched on while T99 is in the spindle, so a
-# joint drive stops where the ball touches the work piece: that is the probe signal.
-PROBE_TOOL = 99
-PROBE_BALL_DIAMETER_MM = 4.0  # used when tools\ has no file for T99
+# Probe: the body T1 (a 3D touch probe, tool 1 as on the MASSO) on the spindle. The
+# design's contact set "probe" (T1 and the work piece) is switched on while T1 is in
+# the spindle, so a joint drive stops where the ball touches the work piece: that is
+# the probe signal.
+PROBE_TOOL = 1
+PROBE_BALL_DIAMETER_MM = 4.0  # used when nc_tools\ has no file for T1
 PROBE_FAST_FEED = 300.0  # mm/min, first touch
 PROBE_SLOW_FEED = 30.0  # mm/min, second (measuring) touch
 PROBE_BACKOFF_MM = 1.0  # back off between the two touches
 PROBE_RETRACT_MM = 3.0  # back off after the measuring touch
-PROBE_CLEARANCE_MM = 5.0  # above the top surface while moving around a boss
+# Probing window: the 3 x 3 grid (canvas units at font scale 1) and the circle
+PROBE_GRID_PX = 320
+PROBE_GRID0 = 85
+PROBE_CELL = 50
+PROBE_CIRCLE_PX = 50
 
 
 def format_position(position: tuple[float, ...]) -> str:
@@ -346,8 +370,13 @@ def find_solidcraft_exe(config: Path | None = None, script: Path | None = None,
 
 
 def start_solidcraft(exe: Path, port: int, model: Path) -> None:
-    """Start SolidCraft in remote mode on port with model, directly (no batch file, no
-    console). It runs on its own: closing the control leaves it open."""
+    """Start SolidCraft in remote mode on port, directly (no batch file, no console), in
+    the model's folder. It runs on its own: closing the control leaves it open.
+
+    The model is not given on the command line: opened that way SolidCraft asks
+    "Linked files in other folders ... Load them?" for the tools in the nc_tools folder. The
+    control opens it through the control channel instead (doc.open), which loads the
+    linked tools without asking."""
     # Not the release exe's own variables (Tcl/Tk paths, PyInstaller's temporary folder).
     env = {key: value for key, value in os.environ.items()
            if not key.upper().startswith(("_PYI", "_MEI"))
@@ -356,7 +385,7 @@ def start_solidcraft(exe: Path, port: int, model: Path) -> None:
              | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
     try:
         subprocess.Popen(
-            [str(exe), "--control", str(port), str(model)], cwd=str(model.parent), env=env,
+            [str(exe), "--control", str(port)], cwd=str(model.parent), env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             close_fds=True, creationflags=flags)
     except OSError as exc:
@@ -589,7 +618,7 @@ def find_tools(measure_result: Any) -> tuple[dict[int, str], list[int]]:
     for body in bodies if isinstance(bodies, list) else []:
         name = body.get("name") if isinstance(body, dict) else None
         match = TOOL_BODY_RE.match(name) if isinstance(name, str) else None
-        if match:
+        if match and 1 <= int(match.group(1)) <= MAX_TOOL:
             number = int(match.group(1))
             tools[number] = name
             if body.get("visible", True):
@@ -792,6 +821,24 @@ def path_points(steps: list[Step]) -> list[tuple[list[tuple[float, float]], bool
     return paths
 
 
+class _ProbeDriver:
+    """The machine of a probing cycle (probing.ProbeMachine): rapid moves, and touches
+    whose slow (measuring) touch runs at the Probing Feedrate."""
+
+    def __init__(self, app: "CncControlApp", feed: float) -> None:
+        self.app = app
+        self.feed = feed
+
+    def position(self) -> tuple[float, ...]:
+        return tuple(self.app.position)
+
+    def move_axis(self, axis: int, value: float) -> None:
+        self.app._move_axis(axis, value)
+
+    def touch(self, axis: int, direction: int, distance: float) -> float:
+        return self.app._touch(axis, direction, distance, self.feed)
+
+
 class ProbeContact(RuntimeError):
     """A joint drive stopped because the probe touched the work piece."""
 
@@ -850,6 +897,11 @@ class CncControlApp:
         self.single_block = False
         self.override = 1.0  # feed override, read by the motion thread
         self.start_line: int | None = None  # Jump to Line
+        self.current_line: int | None = None  # highlighted line (Jump to Line, run, click; Teach)
+        self.block_paused = False  # single block: the run waits between two blocks
+        # Teach in a single block pause: (program lines, taught line, its modal state);
+        # the run goes on from the taught position with the lines after it
+        self.taught_resume: tuple[list[str], int, ModalState | None] | None = None
         self.jobs = 0
         self.modal: ModalState | None = None
         self.run_modal: dict[int, ModalState] = {}
@@ -860,7 +912,10 @@ class CncControlApp:
         self.manual_coolant = False
         self.mdi_history: list[str] = []
         self.mdi_index = 0
-        self.work_offset: tuple[float, ...] = self.settings.work_offset  # G54, machine mm
+        # G54 .. G59 (machine mm / degrees) and the active one (0 .. 5); work_offset is it
+        self.work_offsets: list[tuple[float, ...]] = list(self.settings.work_offsets)
+        self.active_offset = self.settings.active_offset
+        self.offset_names: list[str] = list(self.settings.offset_names)  # Work Offset Name (F4)
         self.run_mode = "program"  # F2 shows the program panel, F3 the jog panel
         self.jog_mode = "step"
         self.jog_step = JOG_STEPS_MM[2]
@@ -872,9 +927,11 @@ class CncControlApp:
         self.probe_triggered = False  # probe input lamp on F3
         self.probe_window: tk.Toplevel | None = None
         self.probe_result = tk.StringVar(value="No probe result yet.")
-        self.probe_search = tk.DoubleVar(value=20.0)  # mm, how far a cycle looks for the surface
-        self.probe_width = tk.DoubleVar(value=100.0)  # mm, boss size estimate (centre cycle)
-        self.probe_depth = tk.DoubleVar(value=5.0)  # mm below the top for edge touches
+        self.probe_settings = ProbeSettings()  # the Probing window's values ([probing])
+        self.probe_outside = False  # Inside/Outside of the Probing window
+        self.probe_vars: dict[str, tk.StringVar] = {}
+        self.probing = False  # a probing cycle runs
+        self.probe_cell: tuple[int, int] | None = None  # its grid cell (None = the circle)
         self.run_program: tuple[list[str], dict[int, ModalState]] | None = None
         self.program_touches: list[ProbeTouch] = []  # G38 touches of the current run
         self.building_tool = False  # a tool is being created in the CAD model
@@ -941,7 +998,8 @@ class CncControlApp:
         label(title, "VIRTUAL CNC", ORANGE, 10, "bold", bg="#071012").pack(side=tk.LEFT)
         self.top_subtitle = label(title, " - SolidCraft", WHITE, 10, bg="#071012")
         self.top_subtitle.pack(side=tk.LEFT)
-        self.top_offset = label(bar, "Work Offset: G54", CYAN, 10, "bold", bg="#071012")
+        self.top_offset = label(bar, f"Work Offset: {WORK_OFFSET_NAMES[self.active_offset]}", CYAN, 10,
+                                "bold", bg="#071012")
         self.top_link = label(bar, "SolidCraft: OFFLINE", CYAN, 10, "bold", bg="#071012")
         self.top_single = label(bar, "Single Block: Off", "#3ddc54", 10, "bold", bg="#071012")
         self.top_jobs = label(bar, "Jobs: 0", CYAN, 10, "bold", bg="#071012")
@@ -1118,6 +1176,7 @@ class CncControlApp:
         self.gcode_view.grid(row=0, column=0, sticky="nsew")
         self.gcode_view.tag_configure("current", background="#5a5206")
         self.gcode_view.tag_configure("number", foreground="#5f7a7d")
+        self.gcode_view.bind("<Button-1>", self._click_program_line)
         self.override_frame = tk.Frame(body, bg=PANEL)
         self.override_frame.grid(row=0, column=0, sticky="nsew")
         label(self.override_frame, "Feed Override", CYAN, 11).pack(anchor="w", padx=10, pady=(10, 0))
@@ -1146,7 +1205,7 @@ class CncControlApp:
             buttons.columnconfigure(column, weight=1, uniform="buttons")
         spec = [
             [("Spindle\nCCW", lambda: self.set_spindle("CCW")), ("Spindle\nSTOP", lambda: self.set_spindle("STOP")),
-             ("Spindle\nCW", lambda: self.set_spindle("CW")), ("", None)],
+             ("Spindle\nCW", lambda: self.set_spindle("CW")), ("Teach\nPosition", self.teach_position)],
             [("Single Block", self.toggle_single_block), ("Coolant\nFlood", self.toggle_coolant),
              ("Go to\nWork Origin", self.go_to_work_origin), ("Jump to\nLine", self.jump_to_line)],
             [("Cycle Start\nCTRL+S", self.cycle_start), ("Feedhold\nEsc", self.feed_hold),
@@ -1250,6 +1309,11 @@ class CncControlApp:
         probe.grid(row=1, column=5, padx=(8, 0))
         probe.bind("<Button-1>", lambda _e: self.probe())
         self.probe_icon = probe
+        # landscape: Teach under the probe icon (no room below HOME there); side: below
+        # Go to Work Origin (see _layout_run_page)
+        self.jog_teach_small = flat_button(pad, "Teach", self.teach_position, font=F(FONT, 10),
+                                           width=5, height=1)
+        self.jog_teach_small.configure(pady=6)
 
         actions = tk.Frame(jog, bg=PANEL)
         actions.grid(row=4, column=0, sticky="ew", padx=8, pady=(0, 8))
@@ -1264,6 +1328,12 @@ class CncControlApp:
                                          font=F(FONT, 9, "bold"), height=1)
         self.origin_button.configure(pady=5)
         self.origin_button.grid(row=0, column=1, sticky="ew", padx=6)
+        # Teach Position as on F2 (bottom right): jog, Teach, jog, Teach...
+        self.jog_teach_button = flat_button(actions, "Teach Position", self.teach_position,
+                                            font=F(FONT, 9, "bold"), height=1)
+        self.jog_teach_button.configure(pady=5)
+        self.jog_teach_button.grid(row=1, column=1, sticky="ew", padx=6, pady=(8, 0))
+        self.jog_teach_small.grid(row=2, column=5, padx=(8, 0), pady=3)
         self._set_jog_mode(self.jog_mode)
         self._set_jog_step(self.jog_step)
         self._on_jog_speed(str(self.jog_speed_pct))
@@ -1277,6 +1347,9 @@ class CncControlApp:
         in two equal columns, with a narrower DRO (see _apply_density)."""
         page = self.pages["F2"]
         blocks = self.run_blocks
+        side = self.orientation == "side"
+        (self.jog_teach_small if side else self.jog_teach_button).grid_remove()
+        (self.jog_teach_button if side else self.jog_teach_small).grid()
         for block in blocks.values():
             block.grid_forget()
         for index in range(9):
@@ -1388,7 +1461,8 @@ class CncControlApp:
             ("Settings file", str(SETTINGS_FILE)),
             ("G00 rapid", f"{self.settings.rapid_feed:g} mm/min"),
             ("G01 default feed", f"{self.settings.default_feed:g} mm/min (until the program sets F)"),
-            ("Work offset G54", "set with the X/Y/Z ZERO buttons; saved in the settings file"),
+            ("Work offsets G54 .. G59", "set with the X/Y/Z ZERO buttons, probing or G10 L2; "
+                                        "saved in the settings file"),
             ("Home / tool change", "  ".join(f"{a}{h:+g}" for a, h in zip(AXES, self._home())) + " mm"),
             ("Travel", ""),
             ("Tool files", f"{TOOLS_DIR}  ({len(self.tool_data)} tools)"),
@@ -1600,16 +1674,15 @@ class CncControlApp:
         restore_button.pack(side=tk.RIGHT, padx=8)
 
     def _build_tools_page(self, page: tk.Frame) -> None:
+        """F4 TOOLS & OFFSETS like the MASSO: the tool table above, the work offsets
+        G54 .. G59 and Home below."""
         box = panel(page)
         box.pack(fill=tk.BOTH, expand=True)
         box.columnconfigure(0, weight=1)
-        box.rowconfigure(2, weight=1)
-        label(box, "Tool table", WHITE, 16, "bold").grid(row=0, column=0, sticky="w", padx=16, pady=(16, 2))
-        intro = label(box, "Tools in the CAD model are bodies named T<number>, fixed to the spindle. "
-                           f"Sizes and cutting data come from the files in {TOOLS_DIR.name}\\.",
-                      MUTED, 9, justify=tk.LEFT, wraplength=900)
-        intro.grid(row=1, column=0, sticky="w", padx=16, pady=(0, 8))
-        self.wrapping_labels.append(intro)
+        box.rowconfigure(1, weight=3)
+        box.rowconfigure(4, weight=2)
+        self.current_tool_label = label(box, "Current tool in use: none", WHITE, 10, "bold")
+        self.current_tool_label.grid(row=0, column=0, sticky="w", padx=16, pady=(10, 4))
         style = ttk.Style(self.root)
         style.theme_use("clam")
         style.configure("Cnc.Treeview", background="#050a0b", fieldbackground="#050a0b",
@@ -1618,40 +1691,210 @@ class CncControlApp:
                         font=F(FONT, 9, "bold"), relief="flat")
         style.map("Cnc.Treeview", background=[("selected", TAB_ACTIVE)])
         style.configure("Vertical.TScrollbar", background=BTN, troughcolor=PANEL, arrowcolor=WHITE)
-        columns = ("tool", "cad", "name", "dia", "length", "free", "teeth", "rpm", "feed", "feedz")
-        heads = ("Tool", "In CAD", "Name", "Ø mm", "Length", "Stick-out", "Teeth", "rpm", "Feed", "Feed Z")
-        widths = (50, 55, 180, 50, 60, 70, 50, 60, 55, 60)
-        frame = tk.Frame(box, bg=PANEL)
-        frame.grid(row=2, column=0, sticky="nsew", padx=16)
-        frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(0, weight=1)
-        self.tool_tree = ttk.Treeview(frame, columns=columns, show="headings", style="Cnc.Treeview")
-        for column, head, width in zip(columns, heads, widths):
-            self.tool_tree.heading(column, text=head)
-            self.tool_tree.column(column, width=width, anchor="w" if column == "name" else "e",
-                                  stretch=column == "name")
-        self.tool_tree.tag_configure("cad", foreground=CUT)
-        self.tool_tree.tag_configure("loaded", foreground="#111", background=CUT)
-        self.tool_tree.grid(row=0, column=0, sticky="nsew")
-        scroll = ttk.Scrollbar(frame, command=self.tool_tree.yview)
-        scroll.grid(row=0, column=1, sticky="ns")
-        self.tool_tree.configure(yscrollcommand=scroll.set)
+
+        def table(row: int, columns: tuple[str, ...], heads: tuple[str, ...], widths: tuple[int, ...],
+                  stretch: tuple[str, ...], height: int, left: tuple[str, ...]) -> ttk.Treeview:
+            frame = tk.Frame(box, bg=PANEL)
+            frame.grid(row=row, column=0, sticky="nsew", padx=16)
+            frame.columnconfigure(0, weight=1)
+            frame.rowconfigure(0, weight=1)
+            tree = ttk.Treeview(frame, columns=columns, show="headings", style="Cnc.Treeview",
+                                height=height, selectmode="browse")
+            for column, head, width in zip(columns, heads, widths):
+                tree.heading(column, text=head)
+                tree.column(column, width=width, anchor="w" if column in left else "e",
+                            stretch=column in stretch)
+            tree.tag_configure("cad", foreground=CUT)
+            tree.tag_configure("loaded", foreground="#111", background=CUT)
+            tree.grid(row=0, column=0, sticky="nsew")
+            scroll = ttk.Scrollbar(frame, command=tree.yview)
+            scroll.grid(row=0, column=1, sticky="ns")
+            tree.configure(yscrollcommand=scroll.set)
+            return tree
+
+        self.tool_tree = table(
+            1, ("tool", "cad", "name", "dia", "length", "free", "teeth", "rpm", "feed", "feedz"),
+            ("Tool", "In CAD", "Name", "Ø mm", "Length", "Stick-out", "Teeth", "rpm", "Feed", "Feed Z"),
+            (50, 55, 180, 50, 60, 70, 50, 60, 55, 60), ("name",), 8, ("name",))
         self.tool_tree.bind("<Double-1>", lambda _e: self.load_selected_tool())
         actions = tk.Frame(box, bg=PANEL)
-        actions.grid(row=3, column=0, sticky="w", padx=16, pady=(12, 6))
+        actions.grid(row=2, column=0, sticky="w", padx=16, pady=(6, 2))
         self.load_tool_button = flat_button(actions, "Load selected tool (M6)", self.load_selected_tool,
-                                            font=F(FONT, 10, "bold"), width=24, height=2)
-        self.load_tool_button.pack(side=tk.LEFT)
+                                            font=F(FONT, 9, "bold"), width=24)
+        self.load_tool_button.pack(side=tk.LEFT, ipady=3)
         self.create_tool_button = flat_button(actions, "Create selected tool in CAD",
-                                              self.create_selected_tool,
-                                              font=F(FONT, 10, "bold"), width=24, height=2)
-        self.create_tool_button.pack(side=tk.LEFT, padx=(8, 0))
+                                              self.create_selected_tool, font=F(FONT, 9, "bold"), width=24)
+        self.create_tool_button.pack(side=tk.LEFT, padx=(8, 0), ipady=3)
         legend = label(box, "Yellow: tool exists in the CAD model. Highlighted: in the spindle. "
+                            f"Sizes and cutting data come from the files in {TOOLS_DIR.name}\\. "
                             "Create: writes nc_tools\\T<n>.sc (holder and cutter from the tool file) unless it "
                             "exists, and links it into the model like the other tools.",
-                       MUTED, 9, justify=tk.LEFT, wraplength=900)
-        legend.grid(row=4, column=0, sticky="w", padx=16, pady=(0, 12))
+                       MUTED, 8, justify=tk.LEFT, wraplength=900)
+        legend.grid(row=3, column=0, sticky="w", padx=16, pady=(0, 8))
         self.wrapping_labels.append(legend)
+
+        self.offset_tree = table(
+            4, ("offset", "name", "x", "y", "z", "a", "b"),
+            ("Work Offset", "Work Offset Name", "X", "Y", "Z", "A", "B"),
+            (90, 160, 90, 90, 90, 80, 80), ("name", "x", "y", "z", "a", "b"), 7, ("offset", "name"))
+        self.offset_tree.bind("<Double-1>", self._edit_offset_cell)
+        offset_actions = tk.Frame(box, bg=PANEL)
+        offset_actions.grid(row=5, column=0, sticky="w", padx=16, pady=(6, 2))
+        self.activate_offset_button = flat_button(offset_actions, "Make selected active",
+                                                  self.activate_selected_offset, font=F(FONT, 9, "bold"),
+                                                  width=24)
+        self.activate_offset_button.pack(side=tk.LEFT, ipady=3)
+        self.offset_here_button = flat_button(offset_actions, "Set selected X Y Z to here",
+                                              self.set_selected_offset_here, font=F(FONT, 9, "bold"),
+                                              width=24)
+        self.offset_here_button.pack(side=tk.LEFT, padx=(8, 0), ipady=3)
+        offsets_legend = label(box, "Machine positions of the work zero (mm, A/B in degrees). Highlighted: "
+                                    "the active work offset. Double-click a value or a name to change it "
+                                    "(Enter saves, Esc cancels). Home: the machine position the Home "
+                                    "button goes to.", MUTED, 8, justify=tk.LEFT, wraplength=900)
+        offsets_legend.grid(row=6, column=0, sticky="w", padx=16, pady=(0, 10))
+        self.wrapping_labels.append(offsets_legend)
+
+    def _refresh_offset_table(self) -> None:
+        """The work offsets G54 .. G59 and Home on F4."""
+        tree = self.offset_tree
+        selected = tree.selection()
+        tree.delete(*tree.get_children())
+        for index, name in enumerate(WORK_OFFSET_NAMES):
+            offset = tuple(self.work_offsets[index]) + (0.0,) * (5 - len(self.work_offsets[index]))
+            tree.insert("", tk.END, iid=str(index), values=(name, self.offset_names[index],
+                                                            *(f"{v:.4f}" for v in offset[:5])),
+                        tags=("loaded",) if index == self.active_offset else ())
+        home = (self.settings.home_x, self.settings.home_y, self.settings.home_z)
+        tree.insert("", tk.END, iid="home", values=("Home", "", *(f"{v:.4f}" for v in home), "", ""))
+        for item in selected:
+            if tree.exists(item):
+                tree.selection_add(item)
+        columns = ["offset"] + ([] if self.orientation == "side" else ["name"]) + ["x", "y", "z"]
+        columns += [key for axis, key in ((3, "a"), (4, "b")) if self._has_axis(axis)]
+        tree.configure(displaycolumns=columns)
+
+    def _edit_offset_cell(self, event: tk.Event) -> None:
+        """Double-click on F4's work offset table: edit the value or name in place."""
+        tree = self.offset_tree
+        row, column = tree.identify_row(event.y), tree.identify_column(event.x)
+        if not row or not column.startswith("#"):
+            return
+        shown = tree["displaycolumns"]
+        if shown in ("#all", ("#all",)):
+            shown = tree["columns"]
+        key = shown[int(column[1:]) - 1]
+        if key == "offset" or (row == "home" and key not in ("x", "y", "z")):
+            return
+        if self.running or self.jogging:
+            self.status.set("Wait until the machine has stopped.")
+            return
+        bbox = tree.bbox(row, column)
+        if not bbox:
+            return
+        x, y, width, height = bbox
+        entry = tk.Entry(tree, font=F(MONO, 10), bg="#050a0b", fg=WHITE, insertbackground=WHITE,
+                         relief=tk.FLAT, highlightthickness=1, highlightcolor=CYAN,
+                         justify=tk.LEFT if key == "name" else tk.RIGHT)
+        entry.insert(0, tree.set(row, key))
+        entry.select_range(0, tk.END)
+        entry.place(x=x, y=y, width=width, height=height)
+        entry.focus_set()
+        done = []
+
+        def finish(save: bool) -> None:
+            if done:
+                return
+            done.append(True)
+            text = entry.get()
+            entry.destroy()
+            if save:
+                self._set_offset_cell(row, key, text)
+
+        entry.bind("<Return>", lambda _e: finish(True))
+        entry.bind("<KP_Enter>", lambda _e: finish(True))
+        entry.bind("<Escape>", lambda _e: finish(False))
+        entry.bind("<FocusOut>", lambda _e: finish(False))
+
+    def _set_offset_cell(self, row: str, key: str, text: str) -> None:
+        """Save an edited cell of the work offset table (Tk thread)."""
+        if key == "name":
+            index = int(row)
+            try:
+                save_offset_name(SETTINGS_FILE, index, text)
+            except (OSError, ValueError) as exc:
+                self.status.set(f"Name not saved: {exc}")
+                return
+            self.offset_names[index] = " ".join(text.split())
+            self._refresh_offset_table()
+            return
+        try:
+            value = float(text.replace(",", "."))
+        except ValueError:
+            self.status.set(f"{key.upper()} must be a number.")
+            return
+        axis = "xyzab".index(key)
+        if row == "home":
+            self._set_home(axis, value)
+            return
+        index = int(row)
+        values = list(self.work_offsets[index]) + [0.0] * (5 - len(self.work_offsets[index]))
+        values[axis] = round(value, 4)
+        self._apply_work_offset(tuple(values), index)
+        self.status.set(f"{WORK_OFFSET_NAMES[index]} {ALL_AXES[axis]} set to machine "
+                        f"{value:+.4f} {axis_unit(axis)}.")
+
+    def _set_home(self, axis: int, value: float) -> None:
+        low, high = self.axis_limits[axis]
+        if not low <= value <= high:
+            self.status.set(f"Home {AXES[axis]} must be within the travel {low:g} to {high:g} mm.")
+            return
+        home = [self.settings.home_x, self.settings.home_y, self.settings.home_z]
+        home[axis] = round(value, 4)
+        try:
+            save_home(SETTINGS_FILE, (home[0], home[1], home[2]))
+        except OSError as exc:
+            self.status.set(f"Home not saved in {SETTINGS_FILE.name}: {exc}")
+            return
+        self.settings = replace_fields(self.settings, home_x=home[0], home_y=home[1], home_z=home[2])
+        self._refresh_offset_table()
+        self.status.set(f"Home {AXES[axis]} set to machine {home[axis]:+.4f} mm.")
+
+    def _selected_offset_row(self) -> str | None:
+        selection = self.offset_tree.selection()
+        if not selection:
+            self.status.set("Select a work offset in the table first.")
+            return None
+        return selection[0]
+
+    def activate_selected_offset(self) -> None:
+        row = self._selected_offset_row()
+        if row is None:
+            return
+        if row == "home":
+            self.status.set("Home is not a work offset: select G54 .. G59.")
+            return
+        self.select_work_offset(int(row))
+
+    def set_selected_offset_here(self) -> None:
+        """The selected work offset (or Home) gets the current machine X, Y, Z."""
+        row = self._selected_offset_row()
+        if row is None:
+            return
+        if self.client is None or self.running or self.jogging:
+            self.status.set("Connect SolidCraft and wait until the machine has stopped.")
+            return
+        if row == "home":
+            for axis in range(len(AXES)):
+                self._set_home(axis, self.position[axis])
+            self.status.set(f"Home set to machine {format_position(tuple(self.position[:3]))}.")
+            return
+        index = int(row)
+        values = list(self.work_offsets[index])
+        values[:3] = [round(v, 4) for v in self.position[:3]]
+        self._apply_work_offset(tuple(values), index)
+        self.status.set(f"{WORK_OFFSET_NAMES[index]} X Y Z set to here: machine "
+                        f"{format_position(tuple(values[:3]))}.")
 
     def _build_conversational_page(self, page: tk.Frame) -> None:
         box = panel(page)
@@ -1693,6 +1936,8 @@ class CncControlApp:
         self.save_button.pack(side=tk.LEFT, padx=4)
         self.save_as_button = flat_button(bar, "Save As...", self.save_nc_file_as, width=10)
         self.save_as_button.pack(side=tk.LEFT, padx=4)
+        self.clear_button = flat_button(bar, "Clear", self.clear_nc_file, width=8)
+        self.clear_button.pack(side=tk.LEFT, padx=4)
         label(bar, textvariable=self.nc_file_text, fg=CYAN, size=10).pack(side=tk.LEFT, padx=12)
         self.line_numbers = tk.Text(right, width=4, font=F(*EDITOR_FONT), bg="#0b1618", fg="#5f7a7d",
                                     relief=tk.FLAT, padx=4, takefocus=False, state=tk.DISABLED)
@@ -1773,6 +2018,7 @@ class CncControlApp:
             self.tool_tree.configure(displaycolumns=("tool", "cad", "name", "dia", "free"))
         else:
             self.tool_tree.configure(displaycolumns="#all")
+        self._refresh_offset_table()
         wrap = SIDE_PANEL_WIDTH - 60 if self.orientation == "side" else 900
         for widget in self.wrapping_labels:
             widget.configure(wraplength=wrap)
@@ -1830,6 +2076,9 @@ class CncControlApp:
             enable(button, not self.jogging)
         enable(self.cycle_button, connected and ((idle and has_program) or (self.running and held)))
         enable(self.hold_button, self.running and not held)
+        for button in (self.machine_buttons["Teach Position"], self.jog_teach_button,
+                       self.jog_teach_small):
+            enable(button, connected and (idle or self.block_paused))
         for name in ("Go to Work Origin", "Jump to Line", "Rewind CTRL+R"):
             enable(self.machine_buttons[name], idle and (connected or name != "Go to Work Origin"))
         enable(self.mdi_run, connected and idle)
@@ -1837,7 +2086,7 @@ class CncControlApp:
                        + [self.restore_button, self.reset_button]):
             enable(button, idle and not self.connecting)
         for button in (self.load_button, self.browse_button, self.new_button, self.save_button,
-                       self.save_as_button):
+                       self.save_as_button, self.clear_button):
             enable(button, idle)
         self.editor.configure(state=tk.NORMAL if idle else tk.DISABLED)
         self.start_button.configure(state=tk.DISABLED if connected else tk.NORMAL,
@@ -2019,7 +2268,7 @@ class CncControlApp:
             self.client.execute("contact.enable_sets", {"enabled": tool == PROBE_TOOL})
 
     def _work(self, position: tuple[float, ...] | None = None) -> tuple[float, ...]:
-        """Work coordinates (G54) of a machine position, default the current one."""
+        """Work coordinates (active work offset) of a machine position, default the current one."""
         position = self.position if position is None else position
         return tuple(round(p - o, 9) + 0.0 for p, o in zip(position, self.work_offset))  # no -0.000
 
@@ -2060,7 +2309,8 @@ class CncControlApp:
                                                         fg="#111" if coolant else WHITE)
         for chip in self.chips.winfo_children():
             chip.destroy()
-        codes = modal.g_codes() if modal else ModalState(None, True, False, None, 0, "STOP", False, None).g_codes()
+        codes = modal.g_codes() if modal else ModalState(None, True, False, None, 0, "STOP", False, None,
+                                                         self.active_offset).g_codes()
         per_row = 3 if self.orientation == "side" else len(codes)  # side panel: narrow view column
         for index, code in enumerate(codes):
             tk.Label(self.chips, text=code, bg=CYAN, fg="#0a2a2d", font=F(FONT, 8),
@@ -2167,13 +2417,7 @@ class CncControlApp:
         if self.running:
             return
         lines = self._editor_text().splitlines()
-        self.gcode_view.configure(state=tk.NORMAL)
-        self.gcode_view.delete("1.0", tk.END)
-        width = len(str(len(lines)))
-        for number, text in enumerate(lines, start=1):
-            self.gcode_view.insert(tk.END, f"{number:>{width}} ", "number")
-            self.gcode_view.insert(tk.END, text + "\n")
-        self.gcode_view.configure(state=tk.DISABLED)
+        self._show_gcode(lines)
         try:
             self.preview_steps = self._compile(lines, self._work(), {})
         except NcError as exc:
@@ -2182,6 +2426,19 @@ class CncControlApp:
                 self.status.set(f"Program error. {exc}")
         self.trail = []
         self._draw_view()
+
+    def _show_gcode(self, lines: list[str]) -> None:
+        """The program in the G-code view on F2, with the current line highlighted."""
+        self.gcode_view.configure(state=tk.NORMAL)
+        self.gcode_view.delete("1.0", tk.END)
+        width = len(str(len(lines)))
+        for number, text in enumerate(lines, start=1):
+            self.gcode_view.insert(tk.END, f"{number:>{width}} ", "number")
+            self.gcode_view.insert(tk.END, text + "\n")
+        if self.current_line and self.current_line <= len(lines):
+            self.gcode_view.tag_add("current", f"{self.current_line}.0", f"{self.current_line}.end+1c")
+            self.gcode_view.see(f"{self.current_line}.0")
+        self.gcode_view.configure(state=tk.DISABLED)
 
     # --- SolidCraft ----------------------------------------------------------
 
@@ -2228,6 +2485,7 @@ class CncControlApp:
                         "SolidCraft is running, but its control channel does not answer, so no "
                         "second one is started. Close SolidCraft (all windows) and click Start / "
                         "Connect SolidCraft again.")
+            open_model = client is not None  # a running SolidCraft, or ours started empty
             if client is not None:
                 reused = True
             else:
@@ -2240,6 +2498,7 @@ class CncControlApp:
                     if not self.design_file.is_file():
                         raise RuntimeError(f"model not found: {self.design_file}")
                     start_solidcraft(exe, port, self.design_file)
+                    open_model = True
                 else:
                     log.info("solidcraft.exe not found (looked at %s); trying %s", source,
                              START_SCRIPT.name)
@@ -2254,7 +2513,7 @@ class CncControlApp:
                 log.info("control channel on port %s answered after %.1f s", client.port,
                          time.monotonic() - started)
             client.timeout = CLIENT_TIMEOUT_S
-            opened = reused and self._show_model(client)
+            opened = (reused or open_model) and self._show_model(client, new_tab=reused)
             coordinate_index, positions, limits = self._wait_for_model(client, reused and not opened)
             log.info("model ready after %.1f s", time.monotonic() - started)
             design = client.execute(
@@ -2277,9 +2536,10 @@ class CncControlApp:
         self._ui(self._connected, client, coordinate_index, positions, reused, tools, current_tool,
                  limits)
 
-    def _show_model(self, client: ControlClient) -> bool:
-        """A running SolidCraft: make the machine's model the active design (worker thread).
-        Shows its tab when it is open, else opens it in a new tab (True)."""
+    def _show_model(self, client: ControlClient, new_tab: bool = True) -> bool:
+        """Make the machine's model the active design (worker thread). Shows its tab when
+        it is open, else opens it (True): in a new tab of a SolidCraft the user had open,
+        in place of the empty design of one the control just started (new_tab False)."""
         target = os.path.normcase(str(self.design_file.resolve()))
         listing = client.execute("document.list", {})
         documents = listing.get("documents", []) if isinstance(listing, dict) else []
@@ -2296,7 +2556,7 @@ class CncControlApp:
         log.info("opening %s in the running SolidCraft", self.design_file)
         client.timeout = MODEL_LOAD_TIMEOUT_S  # opening a large model takes long on a slow PC
         try:
-            result = client.execute("doc.open", {"path": str(self.design_file), "new_tab": True})
+            result = client.execute("doc.open", {"path": str(self.design_file), "new_tab": new_tab})
         finally:
             client.timeout = CLIENT_TIMEOUT_S
         elsewhere = result.get("open_elsewhere") if isinstance(result, dict) else None
@@ -2622,6 +2882,11 @@ class CncControlApp:
         for item in selected:
             if tree.exists(item):
                 tree.selection_add(item)
+        tool = self.current_tool
+        data = self.tool_data.get(tool or -1)
+        text = "none" if not tool else f"T{tool}" + (f"  {data.name}" if data else "")
+        self.current_tool_label.configure(text=f"Current tool in use: {text}")
+        self._refresh_offset_table()
 
     def load_selected_tool(self) -> None:
         if self.client is None or self.running:
@@ -2819,7 +3084,7 @@ class CncControlApp:
             self.status.set(message)
 
     def zero_axis(self, axis: int) -> None:
-        """Axis Zero: the current position becomes 0 of this axis (G54 work offset)."""
+        """Axis Zero: the current position becomes 0 of this axis (active work offset)."""
         if self.client is None or self.running or self.jogging or not self._has_axis(axis):
             return
         self._set_work_axis(axis, self.position[axis])
@@ -2844,16 +3109,50 @@ class CncControlApp:
         values[axis] = round(offset, 4)
         self._apply_work_offset(tuple(values))
 
-    def _apply_work_offset(self, offset: tuple[float, ...]) -> None:
-        """New G54 (Axis Zero, probing or G10 L2 P1): save it and show it (Tk thread)."""
-        self.work_offset = tuple(offset)
+    @property
+    def work_offset(self) -> tuple[float, ...]:
+        """The active work offset (G54 .. G59): machine position of the work zero."""
+        return self.work_offsets[self.active_offset]
+
+    def _apply_work_offset(self, offset: tuple[float, ...], index: int | None = None) -> None:
+        """New work offset (Axis Zero, probing or G10 L2; default the active one): save it
+        and show it (Tk thread)."""
+        index = self.active_offset if index is None else index
+        self.work_offsets[index] = tuple(offset)
         try:
-            save_work_offset(SETTINGS_FILE, self.work_offset)
+            save_work_offset(SETTINGS_FILE, self.work_offsets[index], index)
         except OSError as exc:
             self.status.set(f"Work offset not saved in {SETTINGS_FILE.name}: {exc}")
+        if index == self.active_offset:
+            self._work_offset_changed()
+        self._refresh_offset_table()
+
+    def select_work_offset(self, index: int) -> None:
+        """Make G54 .. G59 the active work offset (probing window; Tk thread)."""
+        if self.running or self.jogging:
+            self.status.set("Wait until the machine has stopped.")
+            return
+        self.active_offset = index
+        self._save_active_offset()
+        self.status.set(f"Work offset {WORK_OFFSET_NAMES[index]} active: machine "
+                        f"{format_position(self.work_offset)}.")
+
+    def _save_active_offset(self) -> None:
+        """The active offset changed (here or by G54 .. G59 in a program): save and show it."""
+        try:
+            save_active_offset(SETTINGS_FILE, self.active_offset)
+        except OSError as exc:
+            self.status.set(f"Work offset not saved in {SETTINGS_FILE.name}: {exc}")
+        self._work_offset_changed()
+
+    def _work_offset_changed(self) -> None:
+        self.top_offset.configure(text=f"Work Offset: {WORK_OFFSET_NAMES[self.active_offset]}")
+        self._refresh_offset_table()
         self.trail = []
         self._show_position(self.position)
         self._refresh_preview()
+        if self.probe_window is not None and self.probe_window.winfo_exists():
+            self._show_probe_offsets()
 
     def _home_pressed(self) -> None:
         if self.client is None or self.running or self.jogging:
@@ -2880,48 +3179,254 @@ class CncControlApp:
         return diameter / 2
 
     def probe(self) -> None:
-        """Probe icon on F3: the probing cycles (like the MASSO probing screen)."""
+        """Probe icon on F3: the Probing window, laid out like the MASSO probing screen."""
         if self.probe_window is not None and self.probe_window.winfo_exists():
             self.probe_window.deiconify()
             self.probe_window.lift()
             return
+        self.probe_settings = load_probe_settings(SETTINGS_FILE, self._probe_radius() * 2)
+        self.probe_outside = self.probe_settings.outside
+        settings = self.probe_settings
         win = tk.Toplevel(self.root, bg=PANEL)
         win.title("Probing")
         win.transient(self.root)
         win.resizable(False, False)
+        win.protocol("WM_DELETE_WINDOW", win.withdraw)
         self.probe_window = win
-        label(win, f"PROBING  -  probe T{PROBE_TOOL}, ball \u00d8{self._probe_radius() * 2:g} mm",
-              CYAN, 11, "bold").grid(row=0, column=0, columnspan=2, sticky="w", padx=12, pady=(10, 2))
-        label(win, "Jog the probe close to the surface first (for an edge: below the top).\n"
-                   "The cycle touches twice (fast, then slow) and sets that axis of the\n"
-                   "work zero G54 to the surface it found (ball radius included).",
-              MUTED, 9, justify="left").grid(row=1, column=0, columnspan=2, sticky="w", padx=12)
-        cycles = (
-            ("Z-   top surface (Z0)", "z"), ("CENTRE of a boss (X0 Y0 Z0)", "centre"),
-            ("X+   left edge (X0)", "x+"), ("X-   right edge (X0)", "x-"),
-            ("Y+   front edge (Y0)", "y+"), ("Y-   back edge (Y0)", "y-"),
-        )
-        for index, (text, kind) in enumerate(cycles):
-            button = flat_button(win, text, lambda k=kind: self.start_probe_cycle(k),
-                                 font=F(FONT, 10, "bold"), width=26, anchor="w", padx=10)
-            button.configure(pady=6)
-            button.grid(row=2 + index // 2, column=index % 2, sticky="ew", padx=6, pady=4)
-        params = tk.Frame(win, bg=PANEL)
-        params.grid(row=5, column=0, columnspan=2, sticky="w", padx=12, pady=(6, 2))
-        for column, (text, variable) in enumerate((
-                ("Search distance mm", self.probe_search),
-                ("Boss size mm", self.probe_width),
-                ("Edge depth mm", self.probe_depth))):
-            label(params, text, MUTED, 9).grid(row=0, column=column * 2, sticky="w", padx=(0, 4))
-            tk.Entry(params, textvariable=variable, width=6, bg="#050a0b", fg=WHITE,
-                     insertbackground=WHITE, relief=tk.FLAT, font=F(MONO, 10)
-                     ).grid(row=0, column=column * 2 + 1, padx=(0, 14))
-        label(win, "", WHITE, 10, textvariable=self.probe_result, justify="left",
-              wraplength=520).grid(row=6, column=0, columnspan=2, sticky="w", padx=12, pady=(6, 4))
-        flat_button(win, "Close", win.withdraw, width=10).grid(row=7, column=1, sticky="e",
-                                                               padx=12, pady=(0, 10))
+        self.probe_vars = {}
 
-    def start_probe_cycle(self, kind: str) -> None:
+        def entry(parent: tk.Misc, key: str, value: float, digits: int = 5, width: int = 11) -> tk.Entry:
+            var = tk.StringVar(value=f"{value:.{digits}f}")
+            self.probe_vars[key] = var
+            return tk.Entry(parent, textvariable=var, width=width, bg="#050a0b", fg=WHITE,
+                            insertbackground=WHITE, relief=tk.FLAT, font=F(MONO, 10),
+                            highlightthickness=1, highlightbackground=EDGE, highlightcolor=CYAN)
+
+        top = tk.Frame(win, bg=PANEL)
+        top.pack(fill="x", padx=12, pady=(10, 0))
+        for column in range(4):
+            top.grid_columnconfigure(column, weight=1, uniform="probe")
+        flat_button(top, "Inside/Outside", self._toggle_probe_mode, font=F(FONT, 9)
+                    ).grid(row=1, column=0, sticky="ew", padx=(0, 8), ipady=2)
+        for column, (text, key, value) in enumerate((("Probe Diameter", "diameter", settings.diameter),
+                                                     ("Probing Feedrate", "feed", settings.feed)), start=1):
+            label(top, text, WHITE, 9).grid(row=0, column=column, sticky="w")
+            entry(top, key, value).grid(row=1, column=column, sticky="w", padx=(0, 8))
+        for column, axis in enumerate(AXES):
+            label(top, f"{axis} Offset", WHITE, 9).grid(row=2, column=column, sticky="w", pady=(8, 0))
+            entry(top, f"offset_{axis}", settings.offset[column]).grid(row=3, column=column, sticky="w",
+                                                                       padx=(0, 8))
+        flat_button(top, "Save Settings", self._save_probe_settings, font=F(FONT, 9)
+                    ).grid(row=3, column=3, sticky="ew", ipady=2)
+        tk.Frame(top, bg=EDGE, height=1).grid(row=4, column=0, columnspan=4, sticky="ew", pady=10)
+        offsets = tk.Frame(top, bg=PANEL)
+        offsets.grid(row=5, column=0, columnspan=4, sticky="ew")
+        # the work offset the probing results go to (it becomes the active one)
+        self.probe_offset_buttons = []
+        for column, name in enumerate(WORK_OFFSET_NAMES):
+            offsets.grid_columnconfigure(column, weight=1, uniform="g5x")
+            button = flat_button(offsets, name, lambda i=column: self.select_work_offset(i), font=F(FONT, 9))
+            button.grid(row=0, column=column, sticky="ew", padx=3, ipady=1)
+            self.probe_offset_buttons.append(button)
+        self._show_probe_offsets()
+        for column, axis in enumerate(AXES):
+            label(top, f"{axis} Position", WHITE, 9).grid(row=6, column=column, sticky="w", pady=(10, 0))
+            entry(top, f"position_{axis}", settings.position[column], 2
+                  ).grid(row=7, column=column, sticky="w", padx=(0, 8))
+
+        middle = tk.Frame(win, bg=PANEL)
+        middle.pack(fill="x", padx=12, pady=(6, 0))
+        left = tk.Frame(middle, bg=PANEL)
+        left.pack(side="left", fill="y")
+        size = round(PROBE_CIRCLE_PX * _font_scale)
+        circle = tk.Canvas(left, width=size, height=size, bg=PANEL, highlightthickness=0, cursor="hand2")
+        circle.pack(side="top", pady=(round(135 * _font_scale), 4))
+        circle.bind("<Button-1>", lambda _e: self.start_probe_cycle(None))
+        circle.bind("<Enter>", lambda _e: self.probe_hint.set(describe(None, self.probe_outside)))
+        circle.bind("<Leave>", lambda _e: self.probe_hint.set(""))
+        self.probe_circle = circle
+        self.probe_circle_text = label(left, "", MUTED, 9)
+        self.probe_circle_text.pack(side="top")
+        boss = tk.Frame(left, bg=PANEL)  # outside only: the boss cycle needs a size and a depth
+        for row, (text, key, value) in enumerate((("Boss Size", "boss_size", settings.boss_size),
+                                                  ("Probe Depth", "depth", settings.depth))):
+            label(boss, text, WHITE, 9).grid(row=row * 2, column=0, sticky="w", pady=(4, 0))
+            entry(boss, key, value, 3, 8).grid(row=row * 2 + 1, column=0, sticky="w")
+        self.probe_boss_fields = boss
+
+        grid_size = round(PROBE_GRID_PX * _font_scale)
+        canvas = tk.Canvas(middle, width=grid_size, height=grid_size, bg=PANEL, highlightthickness=0,
+                           cursor="hand2")
+        canvas.pack(side="right")
+        canvas.bind("<Button-1>", self._probe_grid_click)
+        canvas.bind("<Motion>", self._probe_grid_hover)
+        canvas.bind("<Leave>", lambda _e: self.probe_hint.set(""))
+        self.probe_canvas = canvas
+        # outside corner distances: the field on a top/bottom side is the corner's X
+        # distance, the one on a left/right side its Y distance
+        self.probe_distance_items = []
+        for corner, name in CORNER_KEYS.items():
+            sx, sy = corner
+            dx, dy = settings.corner_distances[corner]
+            for key, value, (x, y) in ((f"{name}_x", dx, (160 + sx * 48, 160 - sy * 118)),
+                                       (f"{name}_y", dy, (160 + sx * 120, 160 - sy * 45))):
+                field = entry(canvas, key, value, 3, 7)
+                self.probe_distance_items.append(
+                    canvas.create_window(round(x * _font_scale), round(y * _font_scale), window=field))
+
+        bottom = tk.Frame(win, bg=PANEL)
+        bottom.pack(fill="x", padx=12, pady=(4, 0))
+        label(bottom, "All values in millimeters", CYAN, 9).pack(side="left")
+        flat_button(bottom, "Exit Probing", win.withdraw, font=F(FONT, 9), width=12
+                    ).pack(side="right", ipady=2)
+        self.probe_hint = tk.StringVar(value="")
+        label(win, "", MUTED, 9, textvariable=self.probe_hint, justify="left",
+              wraplength=round(380 * _font_scale)).pack(fill="x", padx=12, pady=(6, 0))
+        label(win, "", WHITE, 10, textvariable=self.probe_result, justify="left",
+              wraplength=round(380 * _font_scale)).pack(fill="x", padx=12, pady=(4, 10))
+        self._draw_probe_window()
+
+    def _show_probe_offsets(self) -> None:
+        for index, button in enumerate(self.probe_offset_buttons):
+            button.configure(bg=TAB_ACTIVE if index == self.active_offset else BTN)
+
+    def _toggle_probe_mode(self) -> None:
+        if self.probing:
+            return
+        self.probe_outside = not self.probe_outside
+        self._draw_probe_window()
+
+    def _draw_probe_window(self) -> None:
+        """Draw the circle and the 3 x 3 grid of the mode (inside: a pocket, outside: a
+        part) with the red start dots and the probing paths."""
+        k = _font_scale
+        outside = self.probe_outside
+        circle = self.probe_circle
+        circle.delete("all")
+        size = PROBE_CIRCLE_PX
+
+        def c(*points: float) -> list[int]:
+            return [round(p * k) for p in points]
+
+        active = self.probe_cell if self.probing else "none"
+        circle.create_rectangle(*c(1, 1, size - 1, size - 1), fill="#1c2b2d", outline="#050a0b", width=2)
+        circle.create_oval(*c(12, 12, size - 12, size - 12), outline=CUT, width=2)
+        dot = GREEN if active is None else RED
+        if outside:
+            for x, y in ((5, size / 2), (size - 5, size / 2), (size / 2, 5), (size / 2, size - 5)):
+                circle.create_oval(*c(x - 3, y - 3, x + 3, y + 3), fill=dot, outline="")
+        circle.create_oval(*c(size / 2 - 4, size / 2 - 4, size / 2 + 4, size / 2 + 4), fill=dot, outline="")
+        self.probe_circle_text.configure(text="Boss centre" if outside else "Bore centre")
+        if outside:
+            self.probe_boss_fields.pack(side="top", anchor="w")
+        else:
+            self.probe_boss_fields.pack_forget()
+
+        canvas = self.probe_canvas
+        canvas.delete("drawing")
+        tag = ("drawing",)
+        for row in range(3):
+            for column in range(3):
+                x0, y0 = PROBE_GRID0 + column * PROBE_CELL, PROBE_GRID0 + row * PROBE_CELL
+                canvas.create_rectangle(*c(x0, y0, x0 + PROBE_CELL, y0 + PROBE_CELL), fill="#1c2b2d",
+                                        outline="#050a0b", width=2, tags=tag)
+        wall = 53 if outside else 65  # half the yellow outline: part or pocket
+        canvas.create_rectangle(*c(160 - wall, 160 - wall, 160 + wall, 160 + wall), outline=CUT,
+                                width=2, tags=tag)
+
+        def path(*points: float) -> None:
+            canvas.create_line(*c(*points), fill=WHITE, dash=(2, 2), arrow=tk.LAST,
+                               arrowshape=(5, 6, 3), tags=tag)
+
+        dots: dict[tuple[int, int], tuple[float, float]] = {(0, 0): (160, 160)}
+        for sx, sy in ((-1, 0), (1, 0), (0, 1), (0, -1)):
+            if outside:  # beside the part, touching towards it
+                x, y = 160 + sx * 65, 160 - sy * 65
+            else:  # in the pocket, touching the wall
+                x, y = 160 + sx * 42, 160 - sy * 42
+                path(x + sx * 5, y - sy * 5, 160 + sx * 62, 160 - sy * 62)
+            dots[(sx, sy)] = (x, y)
+        for corner in CORNERS:
+            sx, sy = corner
+            if outside:  # beside the first side, then round the corner (clockwise)
+                ox, oy = 160 + sx * 65, 160 - sy * 65
+                if outside_corner_order(corner)[0] == 0:
+                    x, y = ox, 160 - sy * 40
+                    path(x, y - sy * 5, ox, oy, 160 + sx * 40, oy)
+                else:
+                    x, y = 160 + sx * 40, oy
+                    path(x + sx * 5, y, ox, oy, ox, 160 - sy * 40)
+            else:  # in the pocket corner: X wall, then Y wall
+                x, y = 160 + sx * 42, 160 - sy * 42
+                path(x + sx * 5, y, 160 + sx * 62, y)
+                path(x, y - sy * 5, x, 160 - sy * 62)
+            dots[corner] = (x, y)
+        for cell, (x, y) in dots.items():
+            canvas.create_oval(*c(x - 4, y - 4, x + 4, y + 4), fill=GREEN if cell == active else RED,
+                               outline="", tags=tag)
+        for item in self.probe_distance_items:
+            canvas.itemconfigure(item, state=tk.NORMAL if outside else tk.HIDDEN)
+
+    def _probe_cell_at(self, event: tk.Event) -> tuple[int, int] | None:
+        """The grid cell under the mouse: (sx, sy), sx -1 left .. +1 right, sy +1 top."""
+        x, y = event.x / _font_scale, event.y / _font_scale
+        end = PROBE_GRID0 + 3 * PROBE_CELL
+        if not (PROBE_GRID0 - 6 <= x <= end + 6 and PROBE_GRID0 - 6 <= y <= end + 6):
+            return None
+        column = min(2, max(0, int((x - PROBE_GRID0) // PROBE_CELL)))
+        row = min(2, max(0, int((y - PROBE_GRID0) // PROBE_CELL)))
+        return column - 1, 1 - row
+
+    def _probe_grid_click(self, event: tk.Event) -> None:
+        cell = self._probe_cell_at(event)
+        if cell is not None:
+            self.start_probe_cycle(cell)
+
+    def _probe_grid_hover(self, event: tk.Event) -> None:
+        cell = self._probe_cell_at(event)
+        self.probe_hint.set("" if cell is None else describe(cell, self.probe_outside))
+
+    def _probe_settings_from_window(self) -> ProbeSettings:
+        """The values in the window. Raises ValueError naming a field that is not a number."""
+        names = {"diameter": "Probe Diameter", "feed": "Probing Feedrate", "boss_size": "Boss Size",
+                 "depth": "Probe Depth"}
+
+        def value(key: str) -> float:
+            try:
+                return float(self.probe_vars[key].get().replace(",", "."))
+            except ValueError:
+                name = names.get(key) or key.replace("_", " ").replace("offset", "Offset").replace(
+                    "position", "Position")
+                raise ValueError(f"{name} must be a number.") from None
+
+        settings = ProbeSettings(
+            diameter=value("diameter"), feed=value("feed"),
+            offset=tuple(value(f"offset_{a}") for a in AXES),  # type: ignore[arg-type]
+            position=tuple(value(f"position_{a}") for a in AXES),  # type: ignore[arg-type]
+            outside=self.probe_outside,
+            corner_distances={corner: (value(f"{name}_x"), value(f"{name}_y"))
+                              for corner, name in CORNER_KEYS.items()},
+            boss_size=value("boss_size"), depth=value("depth"))
+        settings.check()
+        return settings
+
+    def _save_probe_settings(self) -> None:
+        try:
+            settings = self._probe_settings_from_window()
+            save_probe_settings(SETTINGS_FILE, settings)
+        except (OSError, ValueError) as exc:
+            self.probe_result.set(f"Not saved: {exc}")
+            return
+        self.probe_settings = settings
+        self.probe_result.set(f"Probing settings saved in {SETTINGS_FILE.name}.")
+
+    def start_probe_cycle(self, cell: tuple[int, int] | None) -> None:
+        """Start the cycle of a grid cell (None = the circle). While a cycle runs, a
+        click on any cycle stops it (like MASSO)."""
+        if self.probing:
+            self.stop_event.set()
+            self.probe_result.set("Probing stopped.")
+            return
         if self.client is None:
             self.probe_result.set("Connect SolidCraft first (F1 SETUP).")
             return
@@ -2932,53 +3437,43 @@ class CncControlApp:
             self.probe_result.set(f"Load the probe first: T{PROBE_TOOL} M6 (MDI) or F4 TOOLS.")
             return
         try:
-            search = float(self.probe_search.get())
-            width = float(self.probe_width.get())
-            depth = float(self.probe_depth.get())
-        except (tk.TclError, ValueError):
-            self.probe_result.set("Search distance, boss size and edge depth must be numbers.")
+            settings = self._probe_settings_from_window()
+        except ValueError as exc:
+            self.probe_result.set(str(exc))
             return
-        if search <= 0 or width <= 0 or depth <= 0:
-            self.probe_result.set("Search distance, boss size and edge depth must be greater than 0.")
-            return
+        self.probe_settings = settings
         self.running = True
+        self.probing = True
+        self.probe_cell = cell
         self.stop_event.clear()
         self.hold_event.clear()
         self._update_controls()
-        self.probe_result.set("Probing...")
+        self._draw_probe_window()
+        self.probe_result.set("Probing... (click a cycle again to stop)")
         self.status.set("Probing cycle started...")
-        threading.Thread(target=self._probe_cycle, args=(kind, search, width, depth),
-                         daemon=True).start()
+        threading.Thread(target=self._probe_cycle, args=(cell, settings), daemon=True).start()
 
-    def _probe_cycle(self, kind: str, search: float, width: float, depth: float) -> None:
+    def _probe_cycle(self, cell: tuple[int, int] | None, settings: ProbeSettings) -> None:
         """Run a probing cycle in machine coordinates (worker thread)."""
-        radius = self._probe_radius()
         try:
-            if kind == "z":
-                top = self._touch(2, -1, search)
-                zero = {2: top}
-                text = f"Top surface at machine Z{top:+.3f}"
-            elif kind in ("x+", "x-", "y+", "y-"):
-                axis = 0 if kind[0] == "x" else 1
-                direction = 1 if kind[1] == "+" else -1
-                edge = self._touch(axis, direction, search) + direction * radius
-                zero = {axis: edge}
-                text = f"Edge at machine {AXES[axis]}{edge:+.3f} (ball radius {radius:g} mm added)"
-            else:
-                zero = self._probe_boss_centre(search, width, depth, radius)
-                text = (f"Centre at machine X{zero[0]:+.3f} Y{zero[1]:+.3f}, "
-                        f"top Z{zero[2]:+.3f}; boss {zero['size_x']:.3f} x {zero['size_y']:.3f} mm")
-                zero = {key: value for key, value in zero.items() if isinstance(key, int)}
-            for axis, value in zero.items():
-                self._ui(self._set_work_axis, axis, value)
-            names = ", ".join(f"{AXES[a]}0" for a in sorted(zero))
-            message = f"Probing done. {text}. Work zero {names} set (G54)."
+            result = run_cycle(_ProbeDriver(self, settings.feed), cell, settings)
+            for axis, surface in result.surfaces.items():
+                self._ui(self._set_work_axis, axis, offset_from_surface(surface, axis, settings))
+            names = ", ".join(f"{AXES[a]}{settings.position[a]:g}" for a in sorted(result.surfaces))
+            message = (f"Probing done. {result.text}. {WORK_OFFSET_NAMES[self.active_offset]} set: "
+                       f"it is now {names}.")
         except ProbeContact as contact:
             message = f"Probing stopped: unexpected contact, {contact}."
         except (OSError, RuntimeError, ValueError) as exc:
             message = f"Probing stopped: {exc}"
-        self._ui(self.probe_result.set, message)
-        self._ui(self._program_done, message)
+        self._ui(self._probe_done, message)
+
+    def _probe_done(self, message: str) -> None:
+        self.probing = False
+        self.probe_result.set(message)
+        if self.probe_window is not None and self.probe_window.winfo_exists():
+            self._draw_probe_window()
+        self._program_done(message)
 
     def _move_machine(self, target: tuple[float, ...], feed: float, probing: bool = False) -> bool:
         """Move straight to a machine position. With probing, a touch ends the move and
@@ -3003,7 +3498,8 @@ class CncControlApp:
         target[axis] = value
         self._move_machine(tuple(target), feed or self.settings.rapid_feed)
 
-    def _touch(self, axis: int, direction: int, search: float) -> float:
+    def _touch(self, axis: int, direction: int, search: float,
+               slow_feed: float = PROBE_SLOW_FEED) -> float:
         """Touch a surface along one axis: fast, back off, slow. Returns the machine
         position of the probe centre at the touch and backs off again."""
         low, high = self.axis_limits[axis]
@@ -3017,43 +3513,12 @@ class CncControlApp:
         self._move_axis(axis, self.position[axis] - direction * PROBE_BACKOFF_MM, PROBE_FAST_FEED)
         target = list(self.position)
         target[axis] = min(high, max(low, self.position[axis] + direction * 2 * PROBE_BACKOFF_MM))
-        if not self._move_machine(tuple(target), PROBE_SLOW_FEED, probing=True):
+        if not self._move_machine(tuple(target), slow_feed, probing=True):
             raise RuntimeError("the second (slow) touch found no surface.")
         found = self.position[axis]
         self._ui(self.probe_result.set, f"Touched at machine {AXES[axis]}{found:+.3f}")
         self._move_axis(axis, min(high, max(low, found - direction * PROBE_RETRACT_MM)))
         return found
-
-    def _probe_boss_centre(self, search: float, width: float, depth: float,
-                           radius: float) -> dict[Any, float]:
-        """Centre of a rectangular or round boss: start above its middle. Touches the
-        top, then both sides in X and in Y, depth mm below the top."""
-        top = self._touch(2, -1, search)
-        safe = min(self.axis_limits[2][1], top + PROBE_CLEARANCE_MM)
-        low_z = top - depth
-        result: dict[Any, float] = {2: top}
-        for axis in (0, 1):
-            middle = self.position[axis]
-            low, high = self.axis_limits[axis]
-            reach = width / 2 + radius + PROBE_RETRACT_MM
-            sides = []
-            for direction in (1, -1):  # from the low side moving +, then from the high side
-                # Start beside the boss, within the travel; it must still clear the boss.
-                start = min(high, max(low, middle - direction * reach))
-                if abs(start - middle) < width / 2 + radius:
-                    raise RuntimeError(
-                        f"no room beside the boss in {AXES[axis]}: the travel ends at "
-                        f"{AXES[axis]}{start:g}. Enter a smaller boss size or start nearer the middle.")
-                self._move_axis(2, safe)
-                self._move_axis(axis, start)
-                self._move_axis(2, low_z)
-                sides.append(self._touch(axis, direction, abs(middle - start)))
-            self._move_axis(2, safe)
-            centre = (sides[0] + sides[1]) / 2  # the ball radius cancels out
-            result[axis] = centre
-            result["size_x" if axis == 0 else "size_y"] = sides[1] - sides[0] - 2 * radius
-            self._move_axis(axis, centre)
-        return result
 
     # --- NC program files ----------------------------------------------------
 
@@ -3069,6 +3534,7 @@ class CncControlApp:
         self.editor.edit_modified(False)  # re-arm the <<Modified>> event
         self.editor.tag_remove("current", "1.0", tk.END)
         self.start_line = None
+        self.current_line = None
         self._update_line_numbers()
         self._update_title()
         self._update_controls()
@@ -3155,6 +3621,19 @@ class CncControlApp:
         self._set_program(None, "")
         self.status.set("New program.")
 
+    def clear_nc_file(self) -> None:
+        """Clear on F6: unload the program without saving it (no question; the file on
+        disk stays as it was)."""
+        if self.running:
+            return
+        name = self.nc_path.name if self.nc_path else "the new program"
+        changed = self._is_dirty()
+        self._set_program(None, "")
+        self._highlight_line(None)
+        self.trail = []
+        self._draw_view()
+        self.status.set(f"Cleared {name}" + (": changes not saved." if changed else "."))
+
     def _set_program(self, path: Path | None, text: str) -> None:
         self.nc_path = path
         self.saved_text = text
@@ -3203,6 +3682,7 @@ class CncControlApp:
         return "break"
 
     def _highlight_line(self, line: int | None) -> None:
+        self.current_line = line
         for text in (self.editor, self.gcode_view):
             text.tag_remove("current", "1.0", tk.END)
             if line:
@@ -3221,7 +3701,8 @@ class CncControlApp:
             available_tools=set(self.tools) if self.client else None,
             start_tool=self.current_tool,
             modal_log=modal_log,
-            work_offset=self.work_offset,
+            work_offsets=self.work_offsets,
+            active_offset=self.active_offset,
             **resume,
         )
 
@@ -3266,12 +3747,20 @@ class CncControlApp:
         tool = modal_log[max(before)].tool if before else self.current_tool
         start = next((s.start for s in rest if isinstance(s, (Move, Arc))), None)
         approach: list[Step] = []
-        offset = self.work_offset
-        # A G10 L2 P1 before the start line still applies: the rest is in its coordinates.
-        offsets = [s for s in steps if isinstance(s, SetWorkOffset) and s.line < line]
-        if offsets:
-            offset = offsets[-1].offset
-            approach.append(offsets[-1])
+        # G10 L2 and G54 .. G59 before the start line still apply: the rest is in the
+        # coordinates of the offset active there.
+        offsets = list(self.work_offsets)
+        active = self.active_offset
+        for step in steps:
+            if step.line >= line:
+                break
+            if isinstance(step, SetWorkOffset):
+                offsets[step.index] = step.offset
+                approach.append(step)
+            elif isinstance(step, SelectWorkOffset):
+                active = step.index
+                approach.append(step)
+        offset = offsets[active]
         safe_z = self.settings.home_z - offset[2]
         here = tuple(round(p - o, 9) + 0.0 for p, o in zip(self.position, offset))
         if start is not None and start != here:
@@ -3314,6 +3803,92 @@ class CncControlApp:
         self.trail = []
         self._draw_view()
         self.status.set("Rewound to the start of the program.")
+
+    def _click_program_line(self, event: tk.Event) -> str:
+        """A click in the program view on F2 makes that line the current line (Teach)."""
+        if not self.running:
+            line = int(self.gcode_view.index(f"@{event.x},{event.y}").split(".")[0])
+            if line <= len(self._editor_text().splitlines()):
+                self._highlight_line(line)
+                self.status.set(f"Line {line} selected: Teach Position puts the current position into it.")
+        return "break"
+
+    def teach_position(self) -> None:
+        """Teach Position on F2: the current work position into the program. A program
+        loaded from a file: into the current line (its X Y Z (A B) are replaced). A new
+        program: a G01 line after the current line (the first Teach creates the program)."""
+        if self.client is None or self.jogging or (self.running and not self.block_paused):
+            return
+        work = self._work()
+        values = {axis: work[index] for index, axis in enumerate(ALL_AXES) if self._has_axis(index)}
+        lines = self._editor_text().splitlines()
+        if self.running:
+            self._teach_in_block_pause(lines, values)
+            return
+        if not any(line.strip() for line in lines):
+            lines = new_program(values, WORK_OFFSET_NAMES[self.active_offset], self.current_tool,
+                                self.settings.default_feed)
+            line = next(i for i, text in enumerate(lines, start=1) if text.startswith("G01"))
+            message = f"New program taught: line {line}. Move the machine and Teach again to add lines."
+        elif self.nc_path is None:
+            line = append_line(lines, self.current_line)
+            lines.insert(line - 1, taught_line(values))
+            message = f"Line {line} taught."
+        else:
+            line = self.current_line
+            if not line or line > len(lines):
+                self.status.set("Select the line to teach first: click it in the program view "
+                                "(or Jump to Line).")
+                return
+            new = substitute_coordinates(lines[line - 1], values)
+            if new is None:  # no coordinates to replace: a new line after it
+                line += 1
+                lines.insert(line - 1, taught_line(values))
+                message = f"Line {line - 1} has no coordinates: line {line} taught after it."
+            else:
+                lines[line - 1] = new
+                message = f"Line {line} taught: {new.strip()}"
+        self._set_editor_lines(lines)
+        self.start_line = None
+        self.current_line = line
+        self._update_controls()
+        self._refresh_preview()
+        self._highlight_line(line)
+        self.status.set(message + " Save it on F6.")
+
+    def _set_editor_lines(self, lines: list[str]) -> None:
+        state = self.editor.cget("state")
+        self.editor.configure(state=tk.NORMAL)  # disabled while a program runs
+        self.editor.delete("1.0", tk.END)
+        self.editor.insert("1.0", "\n".join(lines))
+        self.editor.edit_modified(False)
+        self.editor.configure(state=state)
+        self._update_line_numbers()
+        self._update_title()
+
+    def _teach_in_block_pause(self, lines: list[str], values: dict[str, float]) -> None:
+        """Single block pause: the highlighted line (the one just run) gets the current
+        position. Cycle Start goes on from here with the lines after it."""
+        line = self.current_line
+        if not line or line > len(lines):
+            self.status.set("No line to teach: the highlighted line is the one just run.")
+            return
+        state = self.run_modal.get(line)
+        new = substitute_coordinates(lines[line - 1], values)
+        if new is None:  # no coordinates: a G01 line after it, which counts as run
+            line += 1
+            lines.insert(line - 1, taught_line(values))
+            if state is not None:
+                state = replace_fields(state, motion=1)
+            message = f"Line {line} taught after line {line - 1}."
+        else:
+            lines[line - 1] = new
+            message = f"Line {line} taught: {new.strip()}"
+        self._set_editor_lines(lines)
+        self.taught_resume = (lines, line, state)
+        self._highlight_line(line)
+        self._show_gcode(lines)
+        self.status.set(f"{message} Cycle Start goes on from here. Save the program on F6.")
 
     def jump_to_line(self) -> None:
         if self.running:
@@ -3450,8 +4025,25 @@ class CncControlApp:
         held_at = tuple(self.position)
         while self.hold_event.is_set() and not self.stop_event.is_set():
             self.stop_event.wait(0.05)
-        if not self.stop_event.is_set():
+        if not self.stop_event.is_set() and self.taught_resume is None:
             self._return_to_hold_position(held_at)
+
+    def _rest_after_teach(self) -> list[Step]:
+        """After Teach in a single block pause (worker thread): the program after the
+        taught line, compiled from where the machine is now."""
+        lines, line, state = self.taught_resume
+        self.taught_resume = None
+        self.position = self._model_position_now()
+        log: dict[int, ModalState] = {}
+        try:
+            rest = self._compile(lines, self._work(), log, first_line=line + 1, initial_state=state)
+        except NcError as exc:
+            raise RuntimeError(f"after Teach: {exc}") from exc
+        self.run_modal = {n: m for n, m in self.run_modal.items() if n <= line} | log
+        if state is not None:
+            self.run_modal[line] = state
+        self.run_program = (lines, self.run_modal)
+        return rest
 
     def _model_position_now(self) -> tuple[float, ...]:
         """The joints as SolidCraft has them now (worker thread); the GUI's position if
@@ -3493,11 +4085,21 @@ class CncControlApp:
                     break
                 if self.single_block and last_line is not None and step.line and step.line != last_line:
                     self.hold_event.set()
+                    self.block_paused = True
                     self._ui(self._update_controls)
-                    self._ui(self.status.set, f"Single block: press Cycle Start for line {step.line}.")
+                    self._ui(self.status.set, f"Single block: press Cycle Start for line {step.line} "
+                                              "(or Teach Position for the highlighted line).")
                     self._wait_while_held()
+                    self.block_paused = False
+                    self._ui(self._update_controls)
                     if self.stop_event.is_set():
                         break
+                    if self.taught_resume is not None:
+                        rest = self._rest_after_teach()
+                        steps = steps[:index - 1] + rest
+                        if not rest:
+                            break
+                        step = steps[index - 1]
                 if step.line:
                     last_line = step.line
                 where = f"Line {step.line}" if step.line else what
@@ -3505,12 +4107,20 @@ class CncControlApp:
                     self._ui(self._on_step, step, where, f"dwell {step.seconds:g} s")
                     self.stop_event.wait(step.seconds)
                 elif isinstance(step, SetWorkOffset):
-                    # G10 L2 P1: the following steps are relative to the new zero.
+                    # G10 L2: for the active offset the following steps are relative to the new zero.
+                    self.work_offsets[step.index] = tuple(step.offset)
+                    if step.index == self.active_offset:
+                        offset = step.offset
+                    self._ui(self._on_step, step, where, f"{WORK_OFFSET_NAMES[step.index]} set to "
+                                                         f"machine {format_position(step.offset)}")
+                    self._ui(self._apply_work_offset, step.offset, step.index)
+                elif isinstance(step, SelectWorkOffset):
+                    # G54 .. G59: the following steps are relative to this offset's zero.
                     offset = step.offset
-                    self.work_offset = tuple(step.offset)
-                    self._ui(self._on_step, step, where,
-                             f"G54 set to machine {format_position(step.offset)}")
-                    self._ui(self._apply_work_offset, step.offset)
+                    self.active_offset = step.index
+                    self.work_offsets[step.index] = tuple(step.offset)
+                    self._ui(self._on_step, step, where, f"work offset {WORK_OFFSET_NAMES[step.index]}")
+                    self._ui(self._save_active_offset)
                 elif isinstance(step, ToolChange):
                     new = "no tool" if step.tool == 0 else f"T{step.tool}"
                     old = "?" if self.current_tool is None else (
@@ -3606,6 +4216,8 @@ class CncControlApp:
     def _program_done(self, message: str, count_job: bool = False) -> None:
         self.running = False
         self.hold_event.clear()
+        self.block_paused = False
+        self.taught_resume = None
         if count_job:
             self.jobs += 1
         self._current_feed = 0.0

@@ -1,11 +1,11 @@
 %
-(probing_center.nc - top, then X and Y centre of the work piece with the 3D probe T99)
+(probing_center.nc - top, then X and Y centre of the work piece with the 3D probe T1)
 (Work zero G54 = top centre of the work piece, as in cnc_settings.ini)
 (Work piece 100 x 90 x 80 mm: X edges at -50/+50, Y edges at -45/+45, top Z0)
 (At the end the GUI shows the top, the X and Y centre and the widths; it does not)
 (change G54: set the zero with the probing dialog or the ZERO buttons)
 G90 G21 G17
-T99 M6             (3D probe: contact sets on)
+T1 M6             (3D probe: contact sets on)
 G0 X0 Y0
 G0 Z5              (5 mm above the top)
 G38.2 Z-10 F200    (top: touches at Z0)
@@ -37,6 +37,6 @@ G91 G0 Y3
 G90 G0 Z5
 
 G0 X0 Y0           (above the work zero)
-T120 M6            (back to the 12 mm end mill: contact sets off)
+T2 M6            (back to the 12 mm end mill: contact sets off)
 M30
 %

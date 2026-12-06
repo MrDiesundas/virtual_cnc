@@ -10,6 +10,7 @@ from virtual_cnc.nc_interpreter import (
     ModalState,
     NcError,
     Probe,
+    SelectWorkOffset,
     SetWorkOffset,
     ToolChange,
     compile_program,
@@ -218,8 +219,13 @@ class ToolChangeTests(unittest.TestCase):
         self.assertEqual(steps[2].start, (0, 0, 50))
 
     def test_t_on_an_earlier_line_and_no_move_at_change_height(self) -> None:
-        steps = self.compile("T120\nM6", start=(0.0, 0.0, 50.0))
-        self.assertEqual(steps, [ToolChange(2, 120)])
+        steps = self.compile("T2\nM6", start=(0.0, 0.0, 50.0))
+        self.assertEqual(steps, [ToolChange(2, 2)])
+
+    def test_masso_tool_numbers_t1_to_t100(self) -> None:
+        self.assertEqual(self.compile("T100 M6", start=(0.0, 0.0, 50.0)), [ToolChange(1, 100)])
+        with self.assertRaisesRegex(NcError, "T101 is not a valid tool number"):
+            self.compile("T101 M6")
 
     def test_t_alone_does_not_change(self) -> None:
         self.assertEqual(self.compile("T60"), [])
@@ -230,7 +236,7 @@ class ToolChangeTests(unittest.TestCase):
 
     def test_unknown_tool(self) -> None:
         with self.assertRaisesRegex(NcError, "T7 is not in the CAD model"):
-            self.compile("T7 M6", tools={60, 120})
+            self.compile("T7 M6", tools={3, 2})
         self.assertEqual(self.compile("T0 M6", tools={60})[-1], ToolChange(1, 0))
 
     def test_bad_tool_number(self) -> None:
@@ -336,8 +342,46 @@ class WorkOffsetTests(unittest.TestCase):
             compile_program(["G10 L2 P1 Z-270", "G0 Z-20"], (0.0, 0.0, 0.0), ((0, 10), (0, 10), (-280, 0)),
                             work_offset=(0.0, 0.0, 0.0))
 
+    OFFSETS = [(100.0, 50.0, 0.0), (200.0, 60.0, -10.0), (0.0, 0.0, 0.0),
+               (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)]
+
+    def test_g55_selects_the_second_offset(self) -> None:
+        # Machine X100 Y50 Z-20 = G54 work X0 Y0 Z-20 = G55 work X-100 Y-10 Z-10.
+        log: dict = {}
+        steps = compile_program(["G55", "G0 X0", "G54 G0 X0"], (0.0, 0.0, -20.0),
+                                ((-200, 400), (-100, 200), (-280, 0)),
+                                work_offsets=self.OFFSETS, modal_log=log)
+        self.assertEqual(steps[0], SelectWorkOffset(1, 1, (200.0, 60.0, -10.0)))
+        self.assertEqual((steps[1].start, steps[1].end), ((-100.0, -10.0, -10.0), (0.0, -10.0, -10.0)))
+        # back in G54: the same machine point X200 is work X100
+        self.assertEqual(steps[2], SelectWorkOffset(3, 0, (100.0, 50.0, 0.0)))
+        self.assertEqual((steps[3].start, steps[3].end), ((100.0, 0.0, -20.0), (0.0, 0.0, -20.0)))
+        self.assertEqual(log[1].work_offset, 1)
+        self.assertIn("G55 Work Offset", log[1].g_codes())
+        self.assertIn("G54 Work Offset", log[3].g_codes())
+
+    def test_g10_sets_another_offset_without_a_shift(self) -> None:
+        steps = compile_program(["G10 L2 P3 X10 Y20", "G0 X1", "G56", "G0 X1"], (0.0, 0.0, 0.0),
+                                ((-200, 400), (-100, 200), (-280, 0)), work_offsets=self.OFFSETS)
+        self.assertEqual(steps[0], SetWorkOffset(1, (10.0, 20.0, 0.0), 2))
+        self.assertEqual(steps[1].start, (0.0, 0.0, 0.0))  # still G54
+        self.assertEqual(steps[2], SelectWorkOffset(3, 2, (10.0, 20.0, 0.0)))
+        self.assertEqual(steps[3].start, (91.0, 30.0, 0.0))  # machine X101 Y50 in the new G56
+
+    def test_g10_p0_is_the_active_offset(self) -> None:
+        steps = compile_program(["G55", "G10 L2 P0 X0"], (0.0, 0.0, 0.0),
+                                ((-200, 400), (-100, 200), (-280, 0)), work_offsets=self.OFFSETS)
+        self.assertEqual(steps[1], SetWorkOffset(2, (0.0, 60.0, -10.0), 1))
+
+    def test_selecting_an_unknown_offset(self) -> None:
+        self.assertEqual(compile_program(["G54"], (0.0, 0.0, 0.0), LIMITS, work_offset=(0.0, 0.0, 0.0)), [])
+        with self.assertRaisesRegex(NcError, "G55 is not available here"):
+            compile_program(["G55"], (0.0, 0.0, 0.0), LIMITS, work_offset=(0.0, 0.0, 0.0))
+        with self.assertRaisesRegex(NcError, "two work offsets"):
+            compile_program(["G54 G55"], (0.0, 0.0, 0.0), LIMITS, work_offsets=self.OFFSETS)
+
     def test_g10_errors(self) -> None:
-        with self.assertRaisesRegex(NcError, "only G10 L2 P1"):
+        with self.assertRaisesRegex(NcError, "only G10 L2 P0 .. P6"):
             compile_program(["G10 L20 P1 X0"], (0.0, 0.0, 0.0), LIMITS, work_offset=(0.0, 0.0, 0.0))
         with self.assertRaisesRegex(NcError, "not available here"):
             compile_program(["G10 L2 P1 X0"], (0.0, 0.0, 0.0), LIMITS)
@@ -356,7 +400,7 @@ class FiveAxisExampleTests(unittest.TestCase):
         work = tuple(p - o for p, o in zip(position, offset))
         limits = tuple((lo - o, hi - o) for (lo, hi), o in zip(machine, offset))
         steps = compile_program(path.read_text().splitlines(), work, limits, tool_change_z=0 - offset[2],
-                                available_tools={95}, work_offset=offset)
+                                available_tools={4}, work_offset=offset)
         g10 = [s for s in steps if isinstance(s, SetWorkOffset)]
         self.assertEqual(g10[0].offset, (351.696, 74.068, -195.216, 0.0, 0.0))
         b_values = sorted({s.end[4] for s in steps if isinstance(s, Move)})
@@ -373,7 +417,7 @@ class FiveAxisExampleTests(unittest.TestCase):
         work = tuple(0.0 - o for o in offset)  # from machine home
         limits = tuple((lo - o, hi - o) for (lo, hi), o in zip(machine, offset))
         steps = compile_program(path.read_text().splitlines(), work, limits, tool_change_z=0 - offset[2],
-                                available_tools={40}, work_offset=offset)
+                                available_tools={5}, work_offset=offset)
         g10 = [s for s in steps if isinstance(s, SetWorkOffset)]
         self.assertEqual(g10[0].offset, (351.696, 74.068, -215.216, 0.0, 0.0))
         cutting = [s for s in steps if isinstance(s, Move) and not s.rapid and len(set(

@@ -278,11 +278,50 @@ def sync_defaults(data_dir: Path, defaults_dir: Path | None = None,
                 manifest[name] = {"installed": installed, "seen": default}
         except OSError as exc:
             report.errors.append(f"{name} ({exc.strerror or exc})")
+    report.notes.extend(retire_old_tools(data_dir, manifest, sources,
+                                         time.strftime("%Y-%m-%d_%H%M%S") + "_old_tools"))
     try:
         write_manifest(manifest_path, manifest)
     except OSError as exc:
         report.errors.append(f"{MANIFEST_NAME} ({exc.strerror or exc})")
     return report
+
+
+RETIRED_FOLDERS = ("nc_tools/",)  # default files that leave the work folder when no longer shipped
+
+
+def retire_old_tools(data_dir: Path, manifest: dict[str, dict[str, str | None]],
+                     sources: dict[str, Path], stamp: str) -> list[str]:
+    """Default tool files the defaults no longer ship (1.7.0: the tools were renumbered
+    to T1 .. T100, e.g. T99 became T1): unchanged copies go to backup\\<stamp>\\, so
+    the old tool numbers do not show up any more; changed ones stay. Returns notes."""
+    moved: list[str] = []
+    kept: list[str] = []
+    for name, entry in sorted(manifest.items()):
+        if name in sources or not name.startswith(RETIRED_FOLDERS):
+            continue
+        target = data_dir / name
+        if not target.exists():
+            del manifest[name]
+            continue
+        try:
+            if entry.get("installed") and file_hash(target) == entry["installed"]:
+                saved = data_dir / BACKUP_FOLDER_NAME / stamp / name
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(target), str(saved))
+                del manifest[name]
+                moved.append(Path(name).name)
+            else:  # from now on the user's own file: told once
+                del manifest[name]
+                kept.append(Path(name).name)
+        except OSError as exc:
+            kept.append(f"{Path(name).name} ({exc.strerror or exc})")
+    notes = []
+    if moved:
+        notes.append(f"{len(moved)} old tool file(s) moved to {BACKUP_FOLDER_NAME}\\{stamp}")
+    if kept:
+        notes.append(f"kept your changed old tool file(s): {', '.join(kept)}")
+    return notes
 
 
 BACKUP_FOLDER_NAME = "backup"

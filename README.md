@@ -150,7 +150,7 @@ control, rename or delete the work folder, start again.
 
 `defaults_installed.json` in the work folder records what was copied. To upgrade,
 unzip the new release over the old folder (or into a new one): it only brings the
-exe, the changelog and `defaults\`; the work folder is not touched. Files from a release before 1.6.0 (no `defaults\` yet) count as
+exe, the changelog, the manual (`CNC_Control_Manual_1.7.pdf`) and `defaults\`; the work folder is not touched. Files from a release before 1.6.0 (no `defaults\` yet) count as
 changed by the user, so nothing is overwritten. Settings that a newer version adds
 use their built-in default while the user's settings file lacks them.
 
@@ -189,7 +189,8 @@ the rotary axes A and B (a block with several axes moves in a straight line at t
 path feed): G0 (rapid), G1 with F in units per minute, G2/G3 arcs (I/J centre offsets,
 full circles when the end point equals the start; XY plane; a Z word makes
 a helix and P sets the number of turns), G38.2/G38.3 (probe), G4 P (seconds),
-G10 L2 P1 (set G54), G20/G21, G90/G91, M2/M30, comments, `%` and `/` block delete.
+G54..G59 (work offsets), G10 L2 P0..P6 (set a work offset; P0 = the active one),
+G20/G21, G90/G91, M2/M30, comments, `%` and `/` block delete.
 A and B are in degrees: with X/Y/Z in the same block F is the speed along the X/Y/Z
 path and A/B follow; a move of A/B alone runs at F (G0: the rapid feed) in degrees per
 minute. They are not allowed in G2/G3 or G38 blocks. The whole program
@@ -198,11 +199,14 @@ is checked first: errors and moves outside the travel stop it before it starts.
 The screen is laid out like a MASSO G3 control: F1 SETUP (connect, settings),
 F2 PROGRAM & MDI (2D toolpath view, DRO, feed/tool, spindle and machine boxes,
 active G codes, G-code list with feed override 20-150 %, Cycle Start / Feedhold /
-Rewind / Single Block / Jump to Line / Go to Work Origin / MDI), F3 JOG & PROBING (same
+Rewind / Single Block / Jump to Line / Go to Work Origin / Teach Position / MDI), F3 JOG & PROBING (same
 screen with the jog panel: Step mode 1/0.5/0.1/0.01 mm or Continuous mode while a button
 is held, jog feed 1-100 % of G00, X/Y/Z +/- buttons, HOME held 3 s, probe lamp and
-probing cycles), F4 TOOLS & OFFSETS (tool table from `tools\` and the CAD
-model; load a tool), F5 (not simulated) and F6 LOAD FILE (file list and editor).
+probing cycles), F4 TOOLS & OFFSETS (above: the tool
+table from `nc_tools\` and the CAD model, load or create a tool; below: the work offsets
+G54..G59 with name, X Y Z (A B) and Home, double-click to edit, make one active or set
+it to the current position), F5 (not simulated) and F6 LOAD FILE (file list and editor; New, Save, Save As..., Clear = unload the
+program without saving).
 Two screen layouts, switched on F1 SETUP (saved as `[screen] orientation` in
 `cnc_control.ini`; an older settings file's value is used until then):
 - **side** (default): a fixed 600 x 784 px panel (750 x 980 screen pixels at 125 %)
@@ -226,8 +230,8 @@ them is a 3-axis machine: A and B are dimmed and A/B words in a program are an e
 Their limits come from the joints (A ±120°, B endless). HOME turns A and B to 0;
 Go to Work Origin leaves them. G54 has A and B too (`g54_a_deg`, `g54_b_deg`).
 `nc_programms\5axis_drill_6_holes.nc` drills the 6 inclined holes of the 5-axis
-work piece with T95 (3+2: A-50, B in 60° steps); it sets its own G54 with G10 L2 P1.
-`nc_programms\5axis_wave_groove.nc` is simultaneous 5-axis: T40 (Ø4 ball end mill)
+work piece with T4 (3+2: A-50, B in 60° steps); it sets its own G54 with G10 L2 P1.
+`nc_programms\5axis_wave_groove.nc` is simultaneous 5-axis: T5 (Ø4 ball end mill)
 engraves a wavy groove into the R8 fillet on the flange's outer top edge, with a 15°
 lead angle, so X, Y, Z, A and B move in every block. The control has no tool centre
 point control: `cad\nc_generators\wave_groove_5axis.py` computes the machine
@@ -252,9 +256,10 @@ spindle, so the joints are set up for the *tool's* motion relative to the work:
 X+ moves the tool right (the table goes left), Y+ moves the tool away from the operator
 (the table comes forward), Z+ lifts the spindle. Machine zero is the home position;
 the joint values in the model are the machine coordinates (BF20: X 0..480, Y 0..175,
-Z −280..0, Z0 at the top). Programs run in work coordinates (G54, set with the ZERO
-buttons or the probing cycles); the default work zero is the top centre of the work
-piece (100 × 90 × 80 mm) with T120, machine X239.2 Y101.062 Z−230.216.
+Z −280..0, Z0 at the top). Programs run in work coordinates of the active work offset
+(G54..G59: selected in a program, MDI or the Probing window, shown in the top bar; set
+with the ZERO buttons, the probing cycles or G10 L2); the default work zero is the top centre of the work
+piece (100 × 90 × 80 mm) with T2, machine X239.2 Y101.062 Z−230.216.
 
 **Machine model:** `[machine] model` in the settings file names the SolidCraft
 design, relative to the settings file's folder: `_optimill_bf20_3axis_cpl.sc`
@@ -273,20 +278,22 @@ Restart the GUI after changing the model by hand.
 
 Each settings file holds the G00 rapid feed (5000 mm/min), the G01 default
 feed used until a program sets F (250 mm/min), the home position (machine
-X, Y and Z in mm; default 0, 0, 0), the G54 work offset and the model.
+X, Y and Z in mm; default 0, 0, 0), the work offsets G54..G59 (`[work_offset]`
+`g54_x_mm`..`g59_b_deg`, missing ones are 0) with the active one (`active = G54`), and
+the model.
 It is read when the GUI starts.
 
 **Tool change:** tools are bodies named `T<number>` in the model, each fixed rigidly to
 the spindle by a joint "tool-holder T<number>". Since 1.6.2 every tool is a file of its
-own, `nc_tools\T<number>.sc` (T40, T60, T95, T99, T120), linked into the machine models,
+own, `nc_tools\T<number>.sc` (T1 .. T5), linked into the machine models,
 so all machines use the same tools. A tool file's origin is the gauge line (the spindle
 nose) on the tool axis, Z up: the holder (Ø32 × 45 mm) from Z−45 to Z0, the cutter
-below it. A machine model places each tool with its origin on the spindle nose. `T60 M6` first rapids Z up to
-the home Z (the tool change height), then shows `T60` and hides every other tool;
+below it. A machine model places each tool with its origin on the spindle nose. `T3 M6` first rapids Z up to
+the home Z (the tool change height), then shows `T3` and hides every other tool;
 `T0 M6` empties the spindle. A T number that has no body in the model stops the
 program before it starts. There is no tool length compensation yet: Z is the
 spindle position, so a shorter tool's tip is higher. `3axis_tool_change.nc` is a test
-program (square with T120, circle with T60, back to T120).
+program (square with T2, circle with T3, back to T2).
 
 **New tool in CAD:** on F4, a tool that has a file in `nc_tools\` but no body yet
 (not yellow) can be added with **Create selected tool in CAD**. The GUI writes
@@ -298,30 +305,78 @@ with a rigid joint "tool-holder T<n>" to the spindle, hidden, as one step in Sol
 be linked into the other machines too. In an older model whose tools are built in it
 (no tool files), Z first goes to 0 and the tool is built in the model as before.
 
-**Probing:** `T99` in the model is a 3D touch probe (ball Ø4 mm on a Ø3 stylus,
-tip 30 mm below the spindle like T120, data in `nc_tools\T99 (3D-Taster 4,00 mm).tol`).
-The design has a contact set `probe` (T99 and the work piece). The GUI switches the
-design's contact sets on while T99 is in the spindle and off for every other tool, so
+**Teach Position (F2, and on F3 JOG: below Go to Work Origin in the side layout,
+"Teach" under the probe icon in landscape):** writes the current work position (X Y Z, and A B on a 5-axis
+machine; active work offset) into the program, so a program can be taught by moving
+the machine in CAD (drag it or jog), Teach, moving, Teach...
+- No program (empty editor): the first Teach creates one: `(Taught program)`,
+  `G90 G21 G5x` (the active offset), `T<n> M6` (the tool in the spindle), the first
+  `G01 X.. Y.. Z.. F<default feed>` and `M30`. Each further Teach adds a `G01` line
+  after the current line (before `M30`).
+- A program loaded from a file: click a line in the G-code view on F2 (or Jump to Line)
+  to make it the current line; Teach replaces its X Y Z (A B) and keeps its other words
+  and comments. A line without coordinates (e.g. `M3 S1000`) gets a new `G01` line
+  after it.
+- In Single Block mode Teach works in the pause between two blocks: the highlighted
+  line (the one just run) gets the current position, e.g. after dragging the machine
+  in CAD. Cycle Start then goes on from there with the next line (the rest of the
+  program is compiled again from the taught position; the machine does not go back
+  to where it paused).
+- The program is not saved by Teach: save it on F6 (once saved, it counts as loaded
+  from a file and Teach replaces the current line).
+
+**Tool numbers:** T1 to T100 as on the MASSO (T0 = empty spindle); T1 is the probe.
+Shipped: T1 3D probe Ø4, T2 12 mm end mill, T3 6 mm end mill, T4 9.5 mm drill,
+T5 4 mm ball end mill, T6 50 mm face mill (tool file only, create it on F4). Tool files
+or bodies with other numbers are left out. Before 1.7.0 they were T99, T120, T60, T95,
+T40 and T5555: at the first start the unchanged old tool files of the work folder move to
+`backup\<time>_old_tools\`.
+
+**Probing:** `T1` in the model is a 3D touch probe (ball Ø4 mm on a Ø3 stylus,
+tip 30 mm below the spindle like T2, data in `nc_tools\T1 (3D-Taster 4,00 mm).tol`).
+The design has a contact set `probe` (T1 and the work piece). The GUI switches the
+design's contact sets on while T1 is in the spindle and off for every other tool, so
 a joint drive stops where the ball touches the work piece. SolidCraft reports the
 touch (`stopped_by_contact`) and the position where the joint stopped: that is the
 probe signal.
-- Jogging (F3) with T99 stops at the touch, the probe icon lights green and the status
+- Jogging (F3) with T1 stops at the touch, the probe icon lights green and the status
   line shows the position; jog back off the surface to clear it.
-- Click the probe icon on F3 for the probing cycles: Z- top surface, X+/X-/Y+/Y- edge
-  and centre of a boss. Jog the probe close to the surface first (for an edge: below
-  the top; for a boss: above its middle). Each touch is fast (300 mm/min), then backs
-  off 1 mm and touches again slowly (30 mm/min); the result (with the ball radius for
-  edges) becomes the work zero G54 of that axis. Search distance, boss size and edge
-  depth are set in the dialog. In the simulation a touch is found within about 0.01 mm.
+- Click the probe icon on F3 for the Probing window, laid out like the MASSO probing
+  screen (logic in `src\virtual_cnc\probing.py`):
+  - **Inside/Outside** switches between a pocket (probed from inside) and a part
+    (probed from outside). The 3 × 3 grid shows it from above (X right, Y up); click a
+    cell to start its cycle from where the probe is. Hover over a cell to see what it does
+    and where to start:
+    - the centre cell probes the top surface (Z down) and sets Z;
+    - an edge cell probes one side and sets X or Y. Inside, the probe touches towards the
+      pocket wall. Outside, it starts beside the part, below its top;
+    - a corner cell probes two sides and sets X and Y. Outside, the probe touches the
+      first side, goes round the corner clockwise by that corner's X and Y distances
+      (the fields around the grid), then touches the second side.
+  - The **circle** finds the centre of a bore (inside: -X, +X, -Y, +Y) or of a boss
+    (outside, start above its middle: top, then both sides at Probe Depth, Boss Size
+    is its estimated size).
+  - Between touches the probe returns to its start at rapid. Each touch is fast
+    (300 mm/min), backs off 1 mm and touches again at the **Probing Feedrate**. A touch
+    looks up to 50 mm for the surface. Probe Diameter (default from the T1 tool file)
+    adds the ball radius to edges.
+  - The found surface gets the work coordinate in **X/Y/Z Position**:
+    work offset = surface + Offset - Position. **Offset** is a correction, for example a
+    touch plate's thickness. **G54 .. G59** choose the work offset the result goes to
+    (as on MASSO, only that one is updated); the chosen one becomes the active offset.
+  - **Save Settings** writes the values into `[probing]` of the machine's settings file.
+    A cycle always uses the values in the window.
+  - Click any cycle while one runs to stop it.
+  - With 100 mm/min the cycles find the work piece's edges within about 0.07 mm.
 - `G38.2` / `G38.3` in programs and MDI: straight probe move at F towards X/Y/Z,
   stopping at the touch (G38.2 aborts the program when nothing is touched). The rest
-  of the program continues from where the probe stopped. They need T99 in the spindle.
+  of the program continues from where the probe stopped. They need T1 in the spindle.
   At the end of the run the status line and the probing dialog show what was probed
   (work coordinates): the top, and for touches from both sides of X or Y the centre
   (also in machine coordinates) and the width; G54 is not changed (there are no
   variables). `3axis_probe_test.nc` probes the top and left edge, `3axis_probing_center.nc`
   the top and the X and Y centre of the 100 × 90 × 80 mm work piece.
-- With T99 in the spindle, any other move that touches the work piece stops the program
+- With T1 in the spindle, any other move that touches the work piece stops the program
   as a collision.
 
 `tests\default.nc` is a sample helix like a thread around the current position:

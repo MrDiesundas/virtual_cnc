@@ -39,6 +39,25 @@ class SyncDefaultsTests(unittest.TestCase):
         self.assertEqual((again.copied, again.updated, again.differs, again.summary()),
                          ([], [], [], ""))
 
+    def test_old_tool_files_no_longer_shipped_go_to_backup(self) -> None:
+        self.write_default("nc_tools/T99.sc", "probe v1\n")
+        self.write_default("nc_tools/T120.sc", "mill v1\n")
+        sync_defaults(self.app)
+        self.user("nc_tools/T120.sc").write_text("mine\n", encoding="utf-8")
+        (self.defaults / "nc_tools" / "T99.sc").unlink()  # renumbered: T1 instead
+        (self.defaults / "nc_tools" / "T120.sc").unlink()
+        self.write_default("nc_tools/T1.sc", "probe v2\n")
+        report = sync_defaults(self.app)
+        self.assertFalse(self.user("nc_tools/T99.sc").exists())
+        self.assertEqual(self.user("nc_tools/T120.sc").read_text(encoding="utf-8"), "mine\n")
+        self.assertTrue(self.user("nc_tools/T1.sc").is_file())
+        saved = list((self.app / "backup").rglob("T99.sc"))
+        self.assertEqual(len(saved), 1)
+        self.assertIn("1 old tool file(s) moved", report.summary())
+        self.assertIn("kept your changed old tool file(s): T120.sc", report.summary())
+        self.assertEqual(sync_defaults(self.app).summary(), "")  # told once
+        self.assertTrue(self.user("cnc_settings_3axis.ini").is_file())  # other folders untouched
+
     def test_unchanged_file_gets_the_newer_default(self) -> None:
         sync_defaults(self.app)
         self.write_default("nc_tools/T60.tol", "T60 v2\n")  # the next release

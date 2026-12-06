@@ -286,7 +286,7 @@ class ToolFileTests(unittest.TestCase):
 
     def test_shipped_tool_files_match_their_tool_data(self) -> None:
         tools = Path(__file__).resolve().parents[1] / "app_virtual_cnc" / "nc_tools"
-        for number in (40, 60, 95, 99, 120):
+        for number in (1, 2, 3, 4, 5):
             document = read_design_document(tools / f"T{number}.sc")
             self.assertIsNotNone(document, number)
             self.assertEqual(document["features"][0]["name"], f"T{number} holder")
@@ -322,11 +322,12 @@ class FindToolsTests(unittest.TestCase):
     def test_tool_bodies_and_visibility(self) -> None:
         design = {"bodies": [
             {"name": "spindle", "visible": True},
-            {"name": "T120", "visible": True},
-            {"name": "T60", "visible": False},
-            {"name": "T60b", "visible": True},
+            {"name": "T2", "visible": True},
+            {"name": "T3", "visible": False},
+            {"name": "T3b", "visible": True},
+            {"name": "T120", "visible": True},  # outside the MASSO range T1 .. T100
         ]}
-        self.assertEqual(find_tools(design), ({120: "T120", 60: "T60"}, [120]))
+        self.assertEqual(find_tools(design), ({2: "T2", 3: "T3"}, [2]))
 
 
 if __name__ == "__main__":
@@ -520,14 +521,17 @@ class SolidCraftExeTests(unittest.TestCase):
         self.assertIsNone(exe)
         self.assertIn("X:\\nowhere\\solidcraft.exe", looked)
 
-    def test_start_passes_port_and_model_without_the_exe_variables(self) -> None:
+    def test_start_passes_port_without_the_model_and_the_exe_variables(self) -> None:
         from virtual_cnc import cnc_control
         model = self.folder / "optimill_f20_cpl.sc"
         with mock.patch.object(cnc_control.subprocess, "Popen") as popen, \
                 mock.patch.dict(os.environ, {"TCL_LIBRARY": "x", "_PYI_ARCHIVE_FILE": "y"}):
             cnc_control.start_solidcraft(self.exe, 27885, model)
         args, kwargs = popen.call_args
-        self.assertEqual(args[0], [str(self.exe), "--control", "27885", str(model)])
+        # no model on the command line: SolidCraft would ask about the linked tools;
+        # the control opens it through the control channel
+        self.assertEqual(args[0], [str(self.exe), "--control", "27885"])
+        self.assertEqual(kwargs["cwd"], str(self.folder))
         self.assertNotIn("TCL_LIBRARY", kwargs["env"])
         self.assertNotIn("_PYI_ARCHIVE_FILE", kwargs["env"])
         self.assertIn("PATH", {key.upper() for key in kwargs["env"]})

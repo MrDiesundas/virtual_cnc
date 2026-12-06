@@ -1,4 +1,4 @@
-"""Read CNC tool files (an INI-style [Tool] section, as in nc_tools\T60 (...).tol)."""
+"""Read CNC tool files (an INI-style [Tool] section, as in nc_tools\T3 (...).tol)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .app_paths import TOOLS_DIR
+from .nc_interpreter import MAX_TOOL
 TOOL_FILE_PATTERNS = ("*.tol", "*.txt")
 
 
@@ -62,7 +63,8 @@ def read_tool_file(path: Path) -> ToolData:
 
 
 def load_tool_files(folder: Path = TOOLS_DIR) -> dict[int, ToolData]:
-    """All readable tool files in folder (not its subfolders), by tool number."""
+    """All readable tool files in folder (not its subfolders), by tool number; numbers
+    outside T1 .. T100 (the MASSO range) are left out."""
     tools: dict[int, ToolData] = {}
     if not folder.is_dir():
         return tools
@@ -72,5 +74,6 @@ def load_tool_files(folder: Path = TOOLS_DIR) -> dict[int, ToolData]:
                 tool = read_tool_file(path)
             except (OSError, ValueError):
                 continue
-            tools.setdefault(tool.number, tool)
+            if 1 <= tool.number <= MAX_TOOL:
+                tools.setdefault(tool.number, tool)
     return tools

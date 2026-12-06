@@ -4,6 +4,71 @@ Virtual CNC Control: a MASSO G3 style control screen that drives the Optimill BF
 model in SolidCraft. The version and release date are shown in the window title and
 on the F1 SETUP page.
 
+## 1.7.0 (2026-12-06)
+
+The manual `CNC_Control_Manual_1.7.pdf` (in the release folder) shows the new probing
+window, the work offsets, Teach Position and the F4 page.
+
+### No "Linked files in other folders" question at the start
+- SolidCraft asked "This design uses files from ...\nc_tools. Load them?" when the
+  control started it with the model (e.g. after Reset all to defaults). The control now
+  starts SolidCraft without a model and opens the model itself through the control
+  channel, which loads the linked tools without asking. Only the model's tab is open.
+- The browser of both machine models no longer marks the tools T1 .. T5 as changed
+  links (orange mark): the models were saved again after the tool files were renumbered.
+
+### Tool numbers T1 to T100 as on the MASSO, T1 = probe
+- The tools were renumbered: T1 3D probe (was T99), T2 12 mm end mill (T120), T3 6 mm
+  end mill (T60), T4 9.5 mm drill (T95), T5 4 mm ball end mill (T40), T6 50 mm face
+  mill (T5555). Tool files, the tool models `nc_tools\T<n>.sc`, both machine models
+  and the example programs use the new numbers.
+- T words outside T1 .. T100 are an error (T0 = empty spindle); tool files and bodies
+  with other numbers are left out.
+- At the first start the old tool files of the work folder that you never changed move
+  to `backup\<time>_old_tools\`; changed ones are kept (and named in the status line).
+  Programs of your own with the old numbers must be changed (e.g. T99 -> T1).
+
+### Probing window like the MASSO probing screen
+- The probe icon on F3 opens a new Probing window instead of the six cycle buttons:
+  Inside/Outside, Probe Diameter, Probing Feedrate, X/Y/Z Offset, Save Settings, the
+  G54 to G59 row, X/Y/Z Position, a circle (bore or boss centre) and
+  a 3 × 3 grid of the work piece. Its centre probes the top surface, its edges one side
+  and its corners two sides; outside corners go round the corner by the distances
+  around the grid.
+- The found surface gets the X/Y/Z Position as its work coordinate (work offset =
+  surface + Offset - Position). Between touches the probe returns to its start, like MASSO.
+- Save Settings keeps the values in `[probing]` of the machine's settings file.
+
+### Work offsets G54 to G59
+- Six work offsets instead of G54 alone, each saved in the settings file
+  (`g55_x_mm` ..), and the active one (`active = G54`), shown in the top bar.
+- G54 .. G59 in programs and MDI select the work offset; the following blocks are in
+  its coordinates. G10 L2 P1 .. P6 sets G54 .. G59, P0 the active one.
+- The G54 .. G59 buttons of the Probing window choose the offset the probing result
+  goes to (it becomes the active one). ZERO and the DRO values set the active one.
+
+### Teach Position on F2
+- The free button on F2 is now Teach Position: the current work position goes into the
+  program. With no program it creates one and adds a G01 line per Teach (teach a
+  program by moving the machine in CAD, Teach, moving, Teach...). In a program loaded
+  from a file it replaces the coordinates of the current line (click a line in the
+  G-code view to select it). F3 JOG has the same button (jog, Teach, jog, Teach...).
+  In Single Block mode it works in the pause between two
+  blocks: the highlighted line gets the current position and Cycle Start goes on
+  from there.
+
+### Clear on F6 FILES
+- New button Clear after Save As...: unloads the current program without saving and
+  without asking (the file on disk stays as it was).
+
+### F4 TOOLS & OFFSETS like the MASSO
+- Above: "Current tool in use" and the tool table. Below: the work offsets G54 .. G59
+  (Work Offset Name, X, Y, Z, and A, B on a 5-axis machine) and Home; the active offset
+  is highlighted.
+- Double-click a value or a name to change it (Enter saves, Esc cancels); saved in the
+  settings file (`g55_name`, `[home]`). Buttons: Make selected active, Set selected
+  X Y Z to here.
+
 ## 1.6.2 (2026-12-06)
 
 ### Light machine models (much faster, also on laptops)
