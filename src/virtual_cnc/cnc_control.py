@@ -56,6 +56,7 @@ from .cnc_settings import (
     SETTINGS_FILE,
     WORK_OFFSET_NAMES,
     CncSettings,
+    ToolSetter,
     choice_text,
     default_model,
     load_settings,
@@ -64,6 +65,8 @@ from .cnc_settings import (
     save_home,
     save_offset_name,
     save_orientation,
+    save_parking,
+    save_tool_length,
     save_work_offset,
 )
 from .nc_interpreter import (
@@ -71,17 +74,25 @@ from .nc_interpreter import (
     AXES,
     ROTARY_AXES,
     Arc,
+    CenterProbe,
     Dwell,
+    Jump,
+    Message,
     ModalState,
     Move,
+    NcAlarm,
     NcError,
     MAX_TOOL,
+    Pause,
     Probe,
+    ProgramEnd,
     SelectWorkOffset,
+    SetTemporaryOffset,
     SetWorkOffset,
     Step,
     ToolChange,
     compile_program,
+    expand_subprograms,
     is_rotary_only,
 )
 from .probing import (
@@ -150,6 +161,12 @@ def axis_unit(axis: int) -> str:
 # the others.
 TOOL_BODY_RE = re.compile(r"^T(\d+)$")
 TOOL_CHANGE_TIME_S = 1.0  # pause that stands for the change itself
+# F2 Overrides: feed override slider range in percent (G01/G02/G03 feeds; up to x50 so
+# long programs can be watched quickly; rapids keep the G00 rate) and the quick buttons.
+OVERRIDE_MIN_PCT = 10
+OVERRIDE_MAX_PCT = 5000
+OVERRIDE_STEP_PCT = 10
+OVERRIDE_PRESETS_PCT = (1000, 5000)
 # Probe: the body T1 (a 3D touch probe, tool 1 as on the MASSO) on the spindle. The
 # design's contact set "probe" (T1 and the work piece) is switched on while T1 is in
 # the spindle, so a joint drive stops where the ball touches the work piece: that is
@@ -160,6 +177,15 @@ PROBE_FAST_FEED = 300.0  # mm/min, first touch
 PROBE_SLOW_FEED = 30.0  # mm/min, second (measuring) touch
 PROBE_BACKOFF_MM = 1.0  # back off between the two touches
 PROBE_RETRACT_MM = 3.0  # back off after the measuring touch
+# Tool setter: a part whose file (component) is named tool_setter*.sc, fixed to the
+# table. The control keeps a contact set "tool setter" in the design of the setter and
+# the tool in the spindle (hidden tools take part in contact too, so only that tool may
+# be in it), and turns the set "probe" off while T1 is not in the
+# spindle. Touching the setter stops the drive: that is the tool setter input. Auto
+# Tool Zero (F4) measures the tool length with it, as on the MASSO.
+PROBE_CONTACT_SET = "probe"
+TOOL_SETTER_CONTACT_SET = "tool setter"
+TOOL_SETTER_COMPONENT = "tool_setter"
 # Probing window: the 3 x 3 grid (canvas units at font scale 1) and the circle
 PROBE_GRID_PX = 320
 PROBE_GRID0 = 85
@@ -626,6 +652,36 @@ def find_tools(measure_result: Any) -> tuple[dict[int, str], list[int]]:
     return tools, sorted(visible)
 
 
+def find_occurrences(joint_inspection: Any) -> dict[str, str]:
+    """Component name -> occurrence name of every part a joint holds, from a joint.inspect
+    result of all joints (e.g. "T2" -> "T2:1", "tool_setter" -> "tool_setter:1")."""
+    occurrences: dict[str, str] = {}
+    joints = joint_inspection.get("joints") if isinstance(joint_inspection, dict) else None
+    for joint in joints if isinstance(joints, list) else []:
+        for side in ("a", "b"):
+            origin = joint.get(side) if isinstance(joint, dict) else None
+            if not isinstance(origin, dict):
+                continue
+            component, occurrence = origin.get("component_name"), origin.get("occurrence_name")
+            if isinstance(component, str) and isinstance(occurrence, str):
+                occurrences.setdefault(component, occurrence)
+    return occurrences
+
+
+def find_tool_setter(occurrences: dict[str, str]) -> str | None:
+    """The occurrence of the tool setter (a component named tool_setter*), if any."""
+    for component in sorted(occurrences):
+        if component.lower().startswith(TOOL_SETTER_COMPONENT):
+            return occurrences[component]
+    return None
+
+
+def tool_length_from_touch(touch_z: float, gauge_z: float) -> float:
+    """Tool length (spindle nose to tip, mm) from the machine Z where the tip touched
+    the tool setter and the machine Z where the spindle nose would sit on it."""
+    return round(touch_z - gauge_z, 4) + 0.0
+
+
 def tool_label(tool: int | None) -> str:
     if tool is None:
         return "Tool: unknown"
@@ -808,17 +864,25 @@ def label(parent: tk.Misc, text: str = "", fg: str = WHITE, size: int = 10,
     return tk.Label(parent, text=text, fg=fg, bg=bg, font=F(FONT, size, weight), **options)
 
 
-def path_points(steps: list[Step]) -> list[tuple[list[tuple[float, float]], bool]]:
-    """XY polylines of the program's moves: (points, rapid) per move or arc."""
+def path_points(steps: list[Step], offset: tuple[float, ...] = (0.0, 0.0)
+                ) -> list[tuple[list[tuple[float, float]], bool]]:
+    """XY polylines of the program's moves: (points, rapid) per move or arc. The steps
+    are machine coordinates; offset (the work offset) makes them work coordinates."""
+    ox, oy = offset[:2]
     paths = []
     for step in steps:
-        if isinstance(step, Move):
+        if isinstance(step, Move) and not isinstance(step, Jump):
             if step.start[:2] != step.end[:2]:
-                paths.append(([step.start[:2], step.end[:2]], step.rapid))
+                paths.append(([(step.start[0] - ox, step.start[1] - oy),
+                               (step.end[0] - ox, step.end[1] - oy)], step.rapid))
         elif isinstance(step, Arc):
             count = max(8, int(step.turns * 72))
-            paths.append(([step.at(i / count)[:2] for i in range(count + 1)], False))
+            points = [step.at(i / count) for i in range(count + 1)]
+            paths.append(([(x - ox, y - oy) for x, y, *_ in points], False))
     return paths
+
+
+PROBE_DATA_FILE = "MASSO Probe data.txt"  # G38.6 writes its touch points here (programs folder)
 
 
 class _ProbeDriver:
@@ -916,6 +980,12 @@ class CncControlApp:
         self.work_offsets: list[tuple[float, ...]] = list(self.settings.work_offsets)
         self.active_offset = self.settings.active_offset
         self.offset_names: list[str] = list(self.settings.offset_names)  # Work Offset Name (F4)
+        # G92 temporary offset, added to the active work offset; not saved (G92.1 clears it)
+        self.temporary_offset: tuple[float, ...] = (0.0,) * len(ALL_AXES)
+        self.parking = self.settings.parking  # G30 position (machine X Y Z); None: home
+        self.optional_stop = False  # M01 stops only when Optional Stop is on (Ctrl+O)
+        self.line_origin: list[int] = []  # running program line -> editor line (M98 sub-programs)
+        self.message_window: tk.Toplevel | None = None  # MSG display
         self.run_mode = "program"  # F2 shows the program panel, F3 the jog panel
         self.jog_mode = "step"
         self.jog_step = JOG_STEPS_MM[2]
@@ -935,6 +1005,10 @@ class CncControlApp:
         self.run_program: tuple[list[str], dict[int, ModalState]] | None = None
         self.program_touches: list[ProbeTouch] = []  # G38 touches of the current run
         self.building_tool = False  # a tool is being created in the CAD model
+        self.measuring_tool = False  # Auto Tool Zero runs
+        self.tool_setter_occurrence: str | None = None  # the model's tool setter, if any
+        self.tool_occurrences: dict[int, str] = {}  # tool number -> its occurrence
+        self.last_contact_parts = ""  # the parts of the last touch ("tool_setter / T2")
         self.ui_queue: queue.Queue[tuple[Callable[..., Any], tuple[Any, ...]]] = queue.Queue()
 
         self.status = tk.StringVar(value="Press F1 SETUP > Start / Connect SolidCraft to begin.")
@@ -973,6 +1047,7 @@ class CncControlApp:
         root.bind("<Escape>", lambda _e: self.feed_hold())
         root.bind("<Control-r>", lambda _e: self.rewind())
         root.bind("<Control-m>", lambda _e: self.toggle_mdi())
+        root.bind("<Control-o>", lambda _e: self.toggle_optional_stop())
 
         notes = [note for note in (settings_error, self.defaults_report.summary()) if note]
         if notes:
@@ -1002,12 +1077,16 @@ class CncControlApp:
                                 "bold", bg="#071012")
         self.top_link = label(bar, "SolidCraft: OFFLINE", CYAN, 10, "bold", bg="#071012")
         self.top_single = label(bar, "Single Block: Off", "#3ddc54", 10, "bold", bg="#071012")
+        self.top_optional = label(bar, "Opt Stop: Off", "#3ddc54", 10, "bold", bg="#071012",
+                                  cursor="hand2")
+        self.top_optional.bind("<Button-1>", lambda _e: self.toggle_optional_stop())
         self.top_jobs = label(bar, "Jobs: 0", CYAN, 10, "bold", bg="#071012")
         self.top_clock = label(bar, "", WHITE, 10, bg="#071012")
         self.top_clock.pack(side=tk.RIGHT, padx=10)
-        for widget in (self.top_jobs, self.top_single, self.top_link, self.top_offset):
+        for widget in (self.top_jobs, self.top_optional, self.top_single, self.top_link, self.top_offset):
             widget.pack(side=tk.RIGHT, padx=10)
-        self.top_labels = (self.top_clock, self.top_jobs, self.top_single, self.top_link, self.top_offset)
+        self.top_labels = (self.top_clock, self.top_jobs, self.top_optional, self.top_single,
+                           self.top_link, self.top_offset)
 
     def _build_tabs(self) -> None:
         bar = tk.Frame(self.root, bg=BG)
@@ -1180,12 +1259,18 @@ class CncControlApp:
         self.override_frame = tk.Frame(body, bg=PANEL)
         self.override_frame.grid(row=0, column=0, sticky="nsew")
         label(self.override_frame, "Feed Override", CYAN, 11).pack(anchor="w", padx=10, pady=(10, 0))
-        tk.Scale(self.override_frame, from_=20, to=150, resolution=5, orient=tk.HORIZONTAL,
+        tk.Scale(self.override_frame, from_=OVERRIDE_MIN_PCT, to=OVERRIDE_MAX_PCT,
+                 resolution=OVERRIDE_STEP_PCT, orient=tk.HORIZONTAL,
                  variable=self.override_value, command=self._on_override, bg=PANEL, fg=WHITE,
                  troughcolor="#050a0b", highlightthickness=0, activebackground=CYAN,
                  font=F(FONT, 9), length=300).pack(fill=tk.X, padx=10)
-        flat_button(self.override_frame, "Reset (100%)", self._reset_override,
-                    width=14).pack(anchor="w", padx=10, pady=6)
+        override_buttons = tk.Frame(self.override_frame, bg=PANEL)
+        override_buttons.pack(anchor="w", padx=10, pady=6)
+        flat_button(override_buttons, "Reset (100%)", self._reset_override,
+                    width=14).pack(side=tk.LEFT)
+        for percent in OVERRIDE_PRESETS_PCT:
+            flat_button(override_buttons, f"x{percent // 100} ({percent}%)",
+                        lambda p=percent: self._set_override(p), width=14).pack(side=tk.LEFT, padx=(6, 0))
         label(self.override_frame, "G01/G02/G03 feeds only; rapids run at the G00 rate.",
               MUTED, 9).pack(anchor="w", padx=10)
         self.mdi_frame = tk.Frame(body, bg=PANEL)
@@ -1488,7 +1573,7 @@ class CncControlApp:
     # --- Machine and work folder (F1) -------------------------------------------
 
     def _can_restart(self) -> bool:
-        if self.running or self.jogging or self.connecting or self.building_tool:
+        if self.running or self.jogging or self.connecting or self.building_tool or self.measuring_tool:
             self.status.set("Wait until the machine has stopped.")
             return False
         return self._confirm_discard_changes()
@@ -1713,9 +1798,11 @@ class CncControlApp:
             return tree
 
         self.tool_tree = table(
-            1, ("tool", "cad", "name", "dia", "length", "free", "teeth", "rpm", "feed", "feedz"),
-            ("Tool", "In CAD", "Name", "Ø mm", "Length", "Stick-out", "Teeth", "rpm", "Feed", "Feed Z"),
-            (50, 55, 180, 50, 60, 70, 50, 60, 55, 60), ("name",), 8, ("name",))
+            1, ("tool", "cad", "name", "dia", "measured", "length", "free", "teeth", "rpm", "feed",
+                "feedz"),
+            ("Tool", "In CAD", "Name", "Ø mm", "Measured", "Length", "Stick-out", "Teeth", "rpm", "Feed",
+             "Feed Z"),
+            (50, 55, 180, 50, 75, 60, 70, 50, 60, 55, 60), ("name",), 8, ("name",))
         self.tool_tree.bind("<Double-1>", lambda _e: self.load_selected_tool())
         actions = tk.Frame(box, bg=PANEL)
         actions.grid(row=2, column=0, sticky="w", padx=16, pady=(6, 2))
@@ -1725,10 +1812,15 @@ class CncControlApp:
         self.create_tool_button = flat_button(actions, "Create selected tool in CAD",
                                               self.create_selected_tool, font=F(FONT, 9, "bold"), width=24)
         self.create_tool_button.pack(side=tk.LEFT, padx=(8, 0), ipady=3)
+        self.tool_zero_button = flat_button(actions, "Auto Tool Zero", self.auto_tool_zero,
+                                            font=F(FONT, 9, "bold"), width=16)
+        self.tool_zero_button.pack(side=tk.LEFT, padx=(8, 0), ipady=3)
         legend = label(box, "Yellow: tool exists in the CAD model. Highlighted: in the spindle. "
                             f"Sizes and cutting data come from the files in {TOOLS_DIR.name}\\. "
                             "Create: writes nc_tools\\T<n>.sc (holder and cutter from the tool file) unless it "
-                            "exists, and links it into the model like the other tools.",
+                            "exists, and links it into the model like the other tools. Auto Tool "
+                            "Zero: loads the selected tool and measures its length on the tool "
+                            "setter (Measured: spindle nose to tip, mm).",
                        MUTED, 8, justify=tk.LEFT, wraplength=900)
         legend.grid(row=3, column=0, sticky="w", padx=16, pady=(0, 8))
         self.wrapping_labels.append(legend)
@@ -1751,7 +1843,8 @@ class CncControlApp:
         offsets_legend = label(box, "Machine positions of the work zero (mm, A/B in degrees). Highlighted: "
                                     "the active work offset. Double-click a value or a name to change it "
                                     "(Enter saves, Esc cancels). Home: the machine position the Home "
-                                    "button goes to.", MUTED, 8, justify=tk.LEFT, wraplength=900)
+                                    "button and G28 go to. Parking: where G30 goes. G10 in a program "
+                                    "changes an offset until the next start only (as on the MASSO).", MUTED, 8, justify=tk.LEFT, wraplength=900)
         offsets_legend.grid(row=6, column=0, sticky="w", padx=16, pady=(0, 10))
         self.wrapping_labels.append(offsets_legend)
 
@@ -1767,6 +1860,8 @@ class CncControlApp:
                         tags=("loaded",) if index == self.active_offset else ())
         home = (self.settings.home_x, self.settings.home_y, self.settings.home_z)
         tree.insert("", tk.END, iid="home", values=("Home", "", *(f"{v:.4f}" for v in home), "", ""))
+        tree.insert("", tk.END, iid="parking", values=("Parking (G30)", "",
+                                                       *(f"{v:.4f}" for v in self._parking()[:3]), "", ""))
         for item in selected:
             if tree.exists(item):
                 tree.selection_add(item)
@@ -1784,7 +1879,7 @@ class CncControlApp:
         if shown in ("#all", ("#all",)):
             shown = tree["columns"]
         key = shown[int(column[1:]) - 1]
-        if key == "offset" or (row == "home" and key not in ("x", "y", "z")):
+        if key == "offset" or (row in ("home", "parking") and key not in ("x", "y", "z")):
             return
         if self.running or self.jogging:
             self.status.set("Wait until the machine has stopped.")
@@ -1837,6 +1932,9 @@ class CncControlApp:
         if row == "home":
             self._set_home(axis, value)
             return
+        if row == "parking":
+            self._set_parking(axis, value)
+            return
         index = int(row)
         values = list(self.work_offsets[index]) + [0.0] * (5 - len(self.work_offsets[index]))
         values[axis] = round(value, 4)
@@ -1860,6 +1958,26 @@ class CncControlApp:
         self._refresh_offset_table()
         self.status.set(f"Home {AXES[axis]} set to machine {home[axis]:+.4f} mm.")
 
+    def _parking(self) -> tuple[float, ...]:
+        """G30 parking position (machine X Y Z, A B at 0); the home position until set on F4."""
+        return (*(self.parking or self._home()[:3]), 0.0, 0.0)
+
+    def _set_parking(self, axis: int, value: float) -> None:
+        low, high = self.axis_limits[axis]
+        if not low <= value <= high:
+            self.status.set(f"Parking {AXES[axis]} must be within the travel {low:g} to {high:g} mm.")
+            return
+        parking = list(self._parking()[:3])
+        parking[axis] = round(value, 4)
+        try:
+            save_parking(SETTINGS_FILE, (parking[0], parking[1], parking[2]))
+        except OSError as exc:
+            self.status.set(f"Parking position not saved in {SETTINGS_FILE.name}: {exc}")
+            return
+        self.parking = (parking[0], parking[1], parking[2])
+        self._refresh_offset_table()
+        self.status.set(f"Parking {AXES[axis]} set to machine {parking[axis]:+.4f} mm.")
+
     def _selected_offset_row(self) -> str | None:
         selection = self.offset_tree.selection()
         if not selection:
@@ -1871,8 +1989,8 @@ class CncControlApp:
         row = self._selected_offset_row()
         if row is None:
             return
-        if row == "home":
-            self.status.set("Home is not a work offset: select G54 .. G59.")
+        if row in ("home", "parking"):
+            self.status.set("Home and Parking are not work offsets: select G54 .. G59 or G54.1 P1 .. P100.")
             return
         self.select_work_offset(int(row))
 
@@ -1884,10 +2002,10 @@ class CncControlApp:
         if self.client is None or self.running or self.jogging:
             self.status.set("Connect SolidCraft and wait until the machine has stopped.")
             return
-        if row == "home":
+        if row in ("home", "parking"):
             for axis in range(len(AXES)):
-                self._set_home(axis, self.position[axis])
-            self.status.set(f"Home set to machine {format_position(tuple(self.position[:3]))}.")
+                (self._set_home if row == "home" else self._set_parking)(axis, self.position[axis])
+            self.status.set(f"{row.capitalize()} set to machine {format_position(tuple(self.position[:3]))}.")
             return
         index = int(row)
         values = list(self.work_offsets[index])
@@ -2015,7 +2133,7 @@ class CncControlApp:
     def _layout_tools_page(self) -> None:
         """F4: all columns (landscape) or the essential ones (side panel)."""
         if self.orientation == "side":
-            self.tool_tree.configure(displaycolumns=("tool", "cad", "name", "dia", "free"))
+            self.tool_tree.configure(displaycolumns=("tool", "cad", "name", "dia", "measured", "free"))
         else:
             self.tool_tree.configure(displaycolumns="#all")
         self._refresh_offset_table()
@@ -2072,6 +2190,8 @@ class CncControlApp:
         for button in ([self.home_button, self.origin_button, self.load_tool_button,
                         self.create_tool_button] + self.zero_buttons):
             enable(button, connected and idle)
+        enable(self.tool_zero_button, connected and idle and self.tool_setter_occurrence is not None
+               and self.settings.tool_setter is not None)
         for button, _ in list(self.mode_buttons.values()) + list(self.step_buttons.values()):
             enable(button, not self.jogging)
         enable(self.cycle_button, connected and ((idle and has_program) or (self.running and held)))
@@ -2095,6 +2215,7 @@ class CncControlApp:
         self.machine_buttons["Single Block"].configure(bg=YELLOW if self.single_block else BTN,
                                                        fg="#111" if self.single_block else WHITE)
         self.top_single.configure(text=f"Single Block: {'On' if self.single_block else 'Off'}")
+        self.top_optional.configure(text=f"Opt Stop: {'On' if self.optional_stop else 'Off'}")
         if not connected:
             self.state_button.configure(text="OFFLINE\nNOT CONNECTED", bg=BEIGE)
         elif self.running and held:
@@ -2263,19 +2384,46 @@ class CncControlApp:
             text=text + ("  (joint limits of the model)" if from_model else "  (until connected)"))
 
     def _set_contact(self, tool: int | None) -> None:
-        """Contact sets on only while the probe is in the spindle (caller holds the lock)."""
+        """Contact sets for the tool in the spindle (caller holds the lock)."""
         if self.client is not None:
-            self.client.execute("contact.enable_sets", {"enabled": tool == PROBE_TOOL})
+            self._apply_contact(self.client, tool)
+
+    def _apply_contact(self, client: ControlClient, tool: int | None) -> None:
+        """Without a tool setter the contact sets are on only while the probe T1 is in the
+        spindle. With one they stay on: the set "probe" only with T1, the set "tool
+        setter" holds the setter and the tool in the spindle (made when the model lacks it)."""
+        setter = self.tool_setter_occurrence
+        if setter is None:
+            client.execute("contact.enable_sets", {"enabled": tool == PROBE_TOOL})
+            return
+        try:
+            client.execute("contact.edit", {"set": PROBE_CONTACT_SET, "suppressed": tool != PROBE_TOOL})
+        except RuntimeError:
+            pass  # a model without the probe set
+        occurrence = self.tool_occurrences.get(tool, f"T{tool}:1") if tool else None
+        if occurrence:
+            try:
+                client.execute("contact.edit", {"set": TOOL_SETTER_CONTACT_SET,
+                                                "occurrences": [setter, occurrence], "suppressed": False})
+            except RuntimeError:
+                client.execute("contact.create", {"occurrences": [setter, occurrence],
+                                                  "name": TOOL_SETTER_CONTACT_SET})
+        else:
+            try:
+                client.execute("contact.edit", {"set": TOOL_SETTER_CONTACT_SET, "suppressed": True})
+            except RuntimeError:
+                pass  # no set yet: nothing to turn off
+        client.execute("contact.enable_sets", {"enabled": True})
 
     def _work(self, position: tuple[float, ...] | None = None) -> tuple[float, ...]:
         """Work coordinates (active work offset) of a machine position, default the current one."""
         position = self.position if position is None else position
-        return tuple(round(p - o, 9) + 0.0 for p, o in zip(position, self.work_offset))  # no -0.000
+        return tuple(round(p - o, 9) + 0.0 for p, o in zip(position, self.effective_offset))  # no -0.000
 
     def _work_limits(self) -> tuple[tuple[float, float], ...]:
         """The machine travel in work coordinates."""
         return tuple(None if lim is None else (lim[0] - o, lim[1] - o)
-                     for lim, o in zip(self.axis_limits, self.work_offset))
+                     for lim, o in zip(self.axis_limits, self.effective_offset))
 
     def _show_position(self, position: tuple[float, ...]) -> None:
         work = self._work(position)
@@ -2335,7 +2483,7 @@ class CncControlApp:
         """(scale px/mm, centre x mm, centre y mm, canvas width, canvas height)."""
         width = max(self.view.winfo_width(), 50)
         height = max(self.view.winfo_height(), 50)
-        points = [p for path, _ in path_points(self.preview_steps) for p in path]
+        points = [p for path, _ in path_points(self.preview_steps, self.effective_offset) for p in path]
         x, y = self._work()[:2]
         data = self.tool_data.get(self.current_tool or -1)
         radius = data.diameter / 2 if data else 3.0  # keep the whole tool in view
@@ -2368,7 +2516,7 @@ class CncControlApp:
         ox, oy = self._to_canvas(0, 0)
         view.create_line(ox - 8, oy, ox + 8, oy, fill=MUTED)
         view.create_line(ox, oy - 8, ox, oy + 8, fill=MUTED)
-        for path, rapid in path_points(self.preview_steps):
+        for path, rapid in path_points(self.preview_steps, self.effective_offset):
             coords = [c for p in path for c in self._to_canvas(*p)]
             if rapid:
                 view.create_line(*coords, fill=RAPID, dash=(2, 4))
@@ -2418,12 +2566,17 @@ class CncControlApp:
             return
         lines = self._editor_text().splitlines()
         self._show_gcode(lines)
+        skipped: list[NcError] = []
         try:
-            self.preview_steps = self._compile(lines, self._work(), {})
-        except NcError as exc:
+            flat, origin = self._expand(lines)
+            self.preview_steps = self._compile(flat, self.position, {}, skipped=skipped)
+        except NcError as exc:  # NcAlarm: outside the travel, unknown tool
             self.preview_steps = []
             if lines:
-                self.status.set(f"Program error. {exc}")
+                self.status.set(f"Program cannot start. {exc}")
+        else:
+            if skipped:
+                self.status.set(self._skipped_text(skipped, origin) + ".")
         self.trail = []
         self._draw_view()
 
@@ -2523,7 +2676,13 @@ class CncControlApp:
             tools, visible_tools = find_tools(design)
             current_tool = visible_tools[0] if len(visible_tools) == 1 else (
                 0 if tools and not visible_tools else None)
-            client.execute("contact.enable_sets", {"enabled": current_tool == PROBE_TOOL})
+            occurrences = find_occurrences(client.execute("joint.inspect", {}))
+            self.tool_setter_occurrence = find_tool_setter(occurrences)
+            self.tool_occurrences = {number: occurrences.get(name, f"{name}:1")
+                                     for number, name in tools.items()}
+            if self.tool_setter_occurrence:
+                log.info("tool setter %s", self.tool_setter_occurrence)
+            self._apply_contact(client, current_tool)
         except (OSError, RuntimeError, ValueError) as exc:
             log.warning("connect failed after %.1f s: %s: %s", time.monotonic() - started,
                         type(exc).__name__, exc)
@@ -2839,6 +2998,7 @@ class CncControlApp:
         self.current_tool = tool
         self._ui(self._show_machine_state)
         self._ui(self._refresh_tool_table)
+        self._ui(self._show_position, self.position)  # the work Z follows the tool's length
 
     def _sync_model(self) -> None:
         try:
@@ -2872,7 +3032,9 @@ class CncControlApp:
             values = (
                 f"T{number}", "yes" if in_cad else "",
                 data.name if data else "(no tool file)",
-                f"{data.diameter:g}" if data else "", f"{data.total_length:g}" if data else "",
+                f"{data.diameter:g}" if data else "",
+                f"{self.settings.tool_lengths[number]:.3f}" if number in self.settings.tool_lengths else "",
+                f"{data.total_length:g}" if data else "",
                 f"{data.free_length:g}" if data else "", f"{data.teeth}" if data else "",
                 f"{data.spindle_speed:g}" if data else "", f"{data.feed_rate:g}" if data else "",
                 f"{data.feed_rate_z:g}" if data else "",
@@ -2999,6 +3161,98 @@ class CncControlApp:
         return (f"linked from {path.name}" + (f" (written: holder and Ø{data.diameter:g} x "
                                               f"{cutter_length(data):g} mm cutter)" if written else ""))
 
+    def auto_tool_zero(self) -> None:
+        """F4 Auto Tool Zero: load the selected tool and measure its length on the tool setter."""
+        if self.client is None or self.running or self.jogging:
+            return
+        setter = self.settings.tool_setter
+        if self.tool_setter_occurrence is None:
+            self.status.set("The CAD model has no tool setter (a part named tool_setter).")
+            return
+        if setter is None:
+            self.status.set(f"Set up the tool setter first: [tool_setter] in {SETTINGS_FILE.name}.")
+            return
+        selection = self.tool_tree.selection()
+        number = int(selection[0]) if selection else self.current_tool
+        if not number:
+            self.status.set("Select a tool in the table first.")
+            return
+        if number not in self.tools:
+            self.status.set(f"T{number} has no body in the CAD model; add a body named T{number} first.")
+            return
+        self.running = True
+        self.measuring_tool = True
+        self.stop_event.clear()
+        self.hold_event.clear()
+        self._update_controls()
+        self.status.set(f"Auto Tool Zero T{number}...")
+        threading.Thread(target=self._measure_tool, args=(number, setter), daemon=True).start()
+
+    def _measure_tool(self, number: int, setter: ToolSetter) -> None:
+        """Worker for F4 Auto Tool Zero."""
+        try:
+            length, touch_z = self._tool_zero_cycle(number, setter)
+            message = (f"Auto Tool Zero: T{number} length {length:.3f} mm (spindle nose to tip; "
+                       f"touched at machine Z{touch_z:+.3f}).")
+            self._ui(self._tool_measured, number, length, message)
+        except ProbeContact as contact:
+            self._ui(self._tool_measured, number, None, f"Auto Tool Zero stopped: collision, {contact}.")
+        except (OSError, RuntimeError, ValueError) as exc:
+            self._ui(self._tool_measured, number, None, f"Auto Tool Zero T{number} stopped: {exc}")
+
+    def _tool_zero_cycle(self, number: int, setter: ToolSetter) -> tuple[float, float]:
+        """MASSO Auto Tool Zero (worker thread): Z up to home Z, tool change if needed,
+        X Y over the tool setter, rapid down to its safe Z, probe down at the Tool Zero
+        Feedrate (back off and touch again slowly), Z back up. Saves the length (spindle
+        nose to tip) and returns it with the machine Z of the touch."""
+        home_z = self.settings.home_z
+        try:
+            self._move_axis(2, home_z)
+            if self.current_tool != number:
+                self._change_tool(number)
+                self.stop_event.wait(TOOL_CHANGE_TIME_S)
+            target = list(self.position)
+            target[0], target[1] = setter.x, setter.y
+            self._move_machine(tuple(target), self.settings.rapid_feed)
+            self._move_axis(2, setter.z_safe)
+            low = self.axis_limits[2][0]
+            self.last_contact_parts = ""
+            try:
+                touch_z = self._touch(2, -1, setter.z_safe - low, fast_feed=setter.feed)
+            except RuntimeError as exc:
+                if "no contact" in str(exc):
+                    raise RuntimeError(f"the tool setter was not triggered down to machine Z{low:+g}.") from exc
+                raise
+            if TOOL_SETTER_COMPONENT not in self.last_contact_parts.lower():
+                raise RuntimeError(f"T{number} touched {self.last_contact_parts or 'something'}, "
+                                   "not the tool setter.")
+            length = tool_length_from_touch(touch_z, setter.gauge_z)
+            self._move_axis(2, home_z)
+        except (OSError, RuntimeError, ValueError):
+            try:
+                if not self.stop_event.is_set():
+                    self._move_axis(2, home_z)
+            except (OSError, RuntimeError, ValueError):
+                pass
+            raise
+        save_tool_length(SETTINGS_FILE, number, length)
+        lengths = dict(self.settings.tool_lengths)
+        lengths[number] = length
+        self.settings = replace_fields(self.settings, tool_lengths=lengths)
+        return length, touch_z
+
+    def _tool_length_changed(self, message: str) -> None:
+        """A tool was measured during a program (Tk thread)."""
+        self._refresh_tool_table()
+        self._show_position(self.position)
+        self.status.set(message)
+
+    def _tool_measured(self, number: int, length: float | None, message: str) -> None:
+        self.measuring_tool = False
+        self._refresh_tool_table()
+        self._show_position(self.position)
+        self._program_done(message)
+
     def _tool_created(self, number: int, message: str, ok: bool) -> None:
         if ok:
             self.tools[number] = f"T{number}"
@@ -3105,24 +3359,51 @@ class CncControlApp:
         self.status.set(f"{name} set to {value:+.3f} {unit} (work offset {self.work_offset[axis]:+.3f} {unit}).")
 
     def _set_work_axis(self, axis: int, offset: float) -> None:
+        """offset: where the work zero of this axis is (machine); with G92 active the
+        work offset is that minus the G92 offset."""
         values = list(self.work_offset)
-        values[axis] = round(offset, 4)
+        length = self._tool_offset() if axis == 2 else 0.0  # Z: where a reference tool's tip is
+        values[axis] = round(offset - self.temporary_offset[axis] - length, 4)
         self._apply_work_offset(tuple(values))
 
     @property
     def work_offset(self) -> tuple[float, ...]:
-        """The active work offset (G54 .. G59): machine position of the work zero."""
+        """The active work offset (G54 .. G59, G54.1 P1 .. P100): machine position of
+        the work zero."""
         return self.work_offsets[self.active_offset]
 
-    def _apply_work_offset(self, offset: tuple[float, ...], index: int | None = None) -> None:
-        """New work offset (Axis Zero, probing or G10 L2; default the active one): save it
-        and show it (Tk thread)."""
+    @property
+    def effective_offset(self) -> tuple[float, ...]:
+        """The active work offset plus the G92 temporary offset, and in Z the tool length
+        offset of the tool in the spindle: work = machine - this."""
+        offset = [o + t for o, t in zip(self.work_offset, self.temporary_offset)]
+        offset[2] += self._tool_offset()
+        return tuple(offset)
+
+    @property
+    def tool_offsets(self) -> dict[int, float]:
+        """Z tool length offsets of the measured tools (Auto Tool Zero; none without a
+        tool setter)."""
+        setter = self.settings.tool_setter
+        return setter.tool_offsets(self.settings.tool_lengths) if setter is not None else {}
+
+    def _tool_offset(self, tool: int | None = None) -> float:
+        """The Z tool length offset of a tool (default: the one in the spindle)."""
+        tool = self.current_tool if tool is None else tool
+        return self.tool_offsets.get(tool or 0, 0.0)
+
+    def _apply_work_offset(self, offset: tuple[float, ...], index: int | None = None,
+                           save: bool = True) -> None:
+        """New work offset (Axis Zero, probing, F4, G10; default the active one): show it
+        and save it (Tk thread). G10 does not save (save=False): as on the MASSO, it does
+        not overwrite the offsets kept from F4, so they come back at the next start."""
         index = self.active_offset if index is None else index
         self.work_offsets[index] = tuple(offset)
-        try:
-            save_work_offset(SETTINGS_FILE, self.work_offsets[index], index)
-        except OSError as exc:
-            self.status.set(f"Work offset not saved in {SETTINGS_FILE.name}: {exc}")
+        if save:
+            try:
+                save_work_offset(SETTINGS_FILE, self.work_offsets[index], index)
+            except OSError as exc:
+                self.status.set(f"Work offset not saved in {SETTINGS_FILE.name}: {exc}")
         if index == self.active_offset:
             self._work_offset_changed()
         self._refresh_offset_table()
@@ -3146,7 +3427,8 @@ class CncControlApp:
         self._work_offset_changed()
 
     def _work_offset_changed(self) -> None:
-        self.top_offset.configure(text=f"Work Offset: {WORK_OFFSET_NAMES[self.active_offset]}")
+        g92 = " + G92" if any(abs(v) > 1e-9 for v in self.temporary_offset) else ""
+        self.top_offset.configure(text=f"Work Offset: {WORK_OFFSET_NAMES[self.active_offset]}{g92}")
         self._refresh_offset_table()
         self.trail = []
         self._show_position(self.position)
@@ -3223,7 +3505,7 @@ class CncControlApp:
         offsets.grid(row=5, column=0, columnspan=4, sticky="ew")
         # the work offset the probing results go to (it becomes the active one)
         self.probe_offset_buttons = []
-        for column, name in enumerate(WORK_OFFSET_NAMES):
+        for column, name in enumerate(WORK_OFFSET_NAMES[:6]):
             offsets.grid_columnconfigure(column, weight=1, uniform="g5x")
             button = flat_button(offsets, name, lambda i=column: self.select_work_offset(i), font=F(FONT, 9))
             button.grid(row=0, column=column, sticky="ew", padx=3, ipady=1)
@@ -3485,7 +3767,8 @@ class CncControlApp:
         try:
             self._execute_move(Move(0, self.position, tuple(target), feed, False),
                                (0.0,) * len(self.position))
-        except ProbeContact:
+        except ProbeContact as contact:
+            self.last_contact_parts = contact.parts
             if probing:
                 return True
             raise
@@ -3499,7 +3782,7 @@ class CncControlApp:
         self._move_machine(tuple(target), feed or self.settings.rapid_feed)
 
     def _touch(self, axis: int, direction: int, search: float,
-               slow_feed: float = PROBE_SLOW_FEED) -> float:
+               slow_feed: float = PROBE_SLOW_FEED, fast_feed: float = PROBE_FAST_FEED) -> float:
         """Touch a surface along one axis: fast, back off, slow. Returns the machine
         position of the probe centre at the touch and backs off again."""
         low, high = self.axis_limits[axis]
@@ -3507,10 +3790,10 @@ class CncControlApp:
         end = min(high, max(low, start + direction * search))
         target = list(self.position)
         target[axis] = end
-        if not self._move_machine(tuple(target), PROBE_FAST_FEED, probing=True):
+        if not self._move_machine(tuple(target), fast_feed, probing=True):
             raise RuntimeError(f"no contact within {abs(end - start):.1f} mm moving "
                                f"{AXES[axis]}{'+' if direction > 0 else '-'}.")
-        self._move_axis(axis, self.position[axis] - direction * PROBE_BACKOFF_MM, PROBE_FAST_FEED)
+        self._move_axis(axis, self.position[axis] - direction * PROBE_BACKOFF_MM, fast_feed)
         target = list(self.position)
         target[axis] = min(high, max(low, self.position[axis] + direction * 2 * PROBE_BACKOFF_MM))
         if not self._move_machine(tuple(target), slow_feed, probing=True):
@@ -3693,18 +3976,47 @@ class CncControlApp:
 
     def _compile(self, lines: list[str], start: tuple[float, ...],
                  modal_log: dict[int, ModalState], **resume: Any) -> list[Step]:
+        """Compile from start (machine position) with the machine's offsets, travel,
+        home, parking and tools. Lines the MASSO would skip go into resume["skipped"]."""
         return compile_program(
-            lines, start, self._work_limits(),
+            lines, start, self.axis_limits[:len(start)],
             rapid_feed=self.settings.rapid_feed,
             default_feed=self.settings.default_feed,
-            tool_change_z=self.settings.home_z - self.work_offset[2],
             available_tools=set(self.tools) if self.client else None,
             start_tool=self.current_tool,
             modal_log=modal_log,
             work_offsets=self.work_offsets,
             active_offset=self.active_offset,
+            temporary_offset=self.temporary_offset,
+            home=self._home(),
+            parking=self._parking(),
+            tool_diameters={number: data.diameter for number, data in self.tool_data.items()},
+            tool_offsets=self.tool_offsets,
             **resume,
         )
+
+    def _expand(self, lines: list[str]) -> tuple[list[str], list[int]]:
+        """The program with its M98 sub-programs (from the program's folder) inserted,
+        and per line the editor line it belongs to."""
+        folder = self.nc_path.parent if self.nc_path is not None else PROGRAMS_DIR
+        return expand_subprograms(lines, folder)
+
+    def _editor_line(self, line: int | None) -> int | None:
+        """The editor line of a line of the running (expanded) program."""
+        if line and self.line_origin and line <= len(self.line_origin):
+            return self.line_origin[line - 1]
+        return line
+
+    @staticmethod
+    def _skipped_text(skipped: list[NcError], origin: list[int]) -> str:
+        """'Line 3 skipped (...)' or 'Lines 3, 7 skipped (first: ...)', in editor lines."""
+        if not skipped:
+            return ""
+        numbers = sorted({origin[e.line - 1] if e.line <= len(origin) else e.line for e in skipped})
+        shown = ", ".join(str(n) for n in numbers[:8]) + (" ..." if len(numbers) > 8 else "")
+        first = skipped[0]
+        return (f"{'Line' if len(numbers) == 1 else 'Lines'} {shown} skipped as on the MASSO "
+                f"(line {numbers[0]}: {first.reason})")
 
     def cycle_start(self) -> None:
         if self.client is None or self.jogging:
@@ -3720,23 +4032,32 @@ class CncControlApp:
             self.status.set("No program loaded: use F6 LOAD FILE.")
             return
         modal_log: dict[int, ModalState] = {}
+        skipped: list[NcError] = []
+        flat, origin = self._expand(lines)
         try:
-            steps = self._compile(lines, self._work(), modal_log)
-        except NcError as exc:
-            self._highlight_line(exc.line)
+            steps = self._compile(flat, self.position, modal_log, skipped=skipped)
+        except NcError as exc:  # NcAlarm
+            self._highlight_line(origin[exc.line - 1] if exc.line <= len(origin) else exc.line)
             self.status.set(f"Program not started. {exc}")
             return
+        for error in skipped:
+            log.info("skipped %s", error)
+        self.line_origin = origin
         what = "Program"
         if self.start_line:
-            steps = self._steps_from_line(steps, modal_log, self.start_line)
+            first = next((i for i, o in enumerate(origin, start=1) if o == self.start_line), self.start_line)
+            steps = self._steps_from_line(steps, modal_log, first)
             what = f"Program from line {self.start_line}"
             self.start_line = None
         self.run_modal = modal_log
-        self.run_program = (lines, modal_log)
+        self.run_program = (flat, modal_log)
         self.program_touches = []
         self.trail = [self._work()[:2]]
         self._draw_view()
-        self._start_motion(steps, what, count_job=True, offset=self.work_offset)
+        self._start_motion(steps, what, count_job=True)
+        note = self._skipped_text(skipped, origin)
+        if note:
+            self.status.set(f"{what} started. {note}.")
 
     def _steps_from_line(self, steps: list[Step], modal_log: dict[int, ModalState],
                          line: int) -> list[Step]:
@@ -3747,22 +4068,15 @@ class CncControlApp:
         tool = modal_log[max(before)].tool if before else self.current_tool
         start = next((s.start for s in rest if isinstance(s, (Move, Arc))), None)
         approach: list[Step] = []
-        # G10 L2 and G54 .. G59 before the start line still apply: the rest is in the
-        # coordinates of the offset active there.
-        offsets = list(self.work_offsets)
-        active = self.active_offset
+        # G10, G92 and G54 .. G59 before the start line still apply (the steps are
+        # machine positions, so they only change what the DRO shows).
         for step in steps:
             if step.line >= line:
                 break
-            if isinstance(step, SetWorkOffset):
-                offsets[step.index] = step.offset
+            if isinstance(step, (SetWorkOffset, SelectWorkOffset, SetTemporaryOffset)):
                 approach.append(step)
-            elif isinstance(step, SelectWorkOffset):
-                active = step.index
-                approach.append(step)
-        offset = offsets[active]
-        safe_z = self.settings.home_z - offset[2]
-        here = tuple(round(p - o, 9) + 0.0 for p, o in zip(self.position, offset))
+        safe_z = self.settings.home_z
+        here = tuple(self.position)
         if start is not None and start != here:
             approach += home_moves(here, (here[0], here[1], safe_z), self.settings.rapid_feed)
             here = (here[0], here[1], safe_z, *here[3:])
@@ -3873,6 +4187,9 @@ class CncControlApp:
         if not line or line > len(lines):
             self.status.set("No line to teach: the highlighted line is the one just run.")
             return
+        if self.line_origin and self.line_origin != list(range(1, len(self.line_origin) + 1)):
+            self.status.set("Teach in a pause is not possible in a program with sub-programs (M98).")
+            return
         state = self.run_modal.get(line)
         new = substitute_coordinates(lines[line - 1], values)
         if new is None:  # no coordinates: a G01 line after it, which counts as run
@@ -3905,6 +4222,12 @@ class CncControlApp:
         self.single_block = not self.single_block
         self._update_controls()
 
+    def toggle_optional_stop(self) -> None:
+        """Optional Stop (Ctrl+O, as on the MASSO): M01 stops the program only when on."""
+        self.optional_stop = not self.optional_stop
+        self._update_controls()
+        self.status.set(f"Optional Stop {'on: M01 stops' if self.optional_stop else 'off: M01 is passed'}.")
+
     def toggle_coolant(self) -> None:
         if self.running:
             return
@@ -3920,7 +4243,7 @@ class CncControlApp:
     def go_to_work_origin(self) -> None:
         if self.client is None or self.running:
             return
-        target = (self.work_offset[0], self.work_offset[1], self.settings.home_z,
+        target = (self.effective_offset[0], self.effective_offset[1], self.settings.home_z,
                   *self.position[len(AXES):])  # machine; A/B stay
         if all(abs(a - b) < 1e-9 for a, b in zip(target, self.position)):
             self.status.set("Already at the work origin.")
@@ -3967,26 +4290,35 @@ class CncControlApp:
 
     def _run_lines(self, lines: list[str], what: str) -> bool:
         modal_log: dict[int, ModalState] = {}
+        skipped: list[NcError] = []
+        flat, _origin = expand_subprograms(lines, PROGRAMS_DIR)
         try:
-            steps = self._compile(lines, self._work(), modal_log)
+            steps = self._compile(flat, self.position, modal_log, skipped=skipped)
         except NcError as exc:
-            self.status.set(f"{what}: {str(exc).split(': ', 1)[-1]}")
+            self.status.set(f"{what}: {exc.reason}")
             return False
+        if skipped and not steps:
+            self.status.set(f"{what}: skipped as on the MASSO ({skipped[0].reason})")
+            return True
         self.run_modal = {}
-        self.run_program = (lines, modal_log)
+        self.line_origin = []
+        self.run_program = (flat, modal_log)
         self.program_touches = []
         if modal_log:
             self.modal = modal_log[max(modal_log)]
-        self._start_motion(steps, what, offset=self.work_offset)
+        self._start_motion(steps, what)
         return True
 
     def _on_override(self, value: str) -> None:
         self.override = float(value) / 100.0
         self._show_feed(self._current_feed)
 
+    def _set_override(self, percent: int) -> None:
+        self.override_value.set(percent)
+        self._on_override(str(percent))
+
     def _reset_override(self) -> None:
-        self.override_value.set(100)
-        self._on_override("100")
+        self._set_override(100)
 
     # --- Running -------------------------------------------------------------
 
@@ -4009,7 +4341,7 @@ class CncControlApp:
 
     def _on_step(self, step: Step, where: str, text: str) -> None:
         if step.line:
-            self._highlight_line(step.line)
+            self._highlight_line(self._editor_line(step.line))
             modal = self.run_modal.get(step.line)
             if modal is not None:
                 self.modal = modal
@@ -4036,13 +4368,14 @@ class CncControlApp:
         self.position = self._model_position_now()
         log: dict[int, ModalState] = {}
         try:
-            rest = self._compile(lines, self._work(), log, first_line=line + 1, initial_state=state)
+            rest = self._compile(lines, self.position, log, first_line=line + 1, initial_state=state)
         except NcError as exc:
             raise RuntimeError(f"after Teach: {exc}") from exc
         self.run_modal = {n: m for n, m in self.run_modal.items() if n <= line} | log
         if state is not None:
             self.run_modal[line] = state
         self.run_program = (lines, self.run_modal)
+        self.line_origin = list(range(1, len(lines) + 1))
         return rest
 
     def _model_position_now(self) -> tuple[float, ...]:
@@ -4074,7 +4407,10 @@ class CncControlApp:
                 return
 
     def _execute(self, steps: list[Step], what: str, count_job: bool,
-                 offset: tuple[float, ...]) -> None:
+                 offset: tuple[float, ...] = ()) -> None:
+        """Run the steps (worker thread). Their positions are machine coordinates."""
+        zero = (0.0,) * len(self.position)
+        runs = 1  # M30 L: how often the program has run
         try:
             last_line: int | None = None
             index = 0
@@ -4087,7 +4423,8 @@ class CncControlApp:
                     self.hold_event.set()
                     self.block_paused = True
                     self._ui(self._update_controls)
-                    self._ui(self.status.set, f"Single block: press Cycle Start for line {step.line} "
+                    self._ui(self.status.set, f"Single block: press Cycle Start for line "
+                                              f"{self._editor_line(step.line)} "
                                               "(or Teach Position for the highlighted line).")
                     self._wait_while_held()
                     self.block_paused = False
@@ -4102,52 +4439,110 @@ class CncControlApp:
                         step = steps[index - 1]
                 if step.line:
                     last_line = step.line
-                where = f"Line {step.line}" if step.line else what
+                where = f"Line {self._editor_line(step.line)}" if step.line else what
                 if isinstance(step, Dwell):
                     self._ui(self._on_step, step, where, f"dwell {step.seconds:g} s")
                     self.stop_event.wait(step.seconds)
                 elif isinstance(step, SetWorkOffset):
-                    # G10 L2: for the active offset the following steps are relative to the new zero.
+                    # G10: shown, used until the next start, not saved (as on the MASSO)
                     self.work_offsets[step.index] = tuple(step.offset)
-                    if step.index == self.active_offset:
-                        offset = step.offset
                     self._ui(self._on_step, step, where, f"{WORK_OFFSET_NAMES[step.index]} set to "
                                                          f"machine {format_position(step.offset)}")
-                    self._ui(self._apply_work_offset, step.offset, step.index)
+                    self._ui(self._apply_work_offset, step.offset, step.index, False)
                 elif isinstance(step, SelectWorkOffset):
-                    # G54 .. G59: the following steps are relative to this offset's zero.
-                    offset = step.offset
                     self.active_offset = step.index
-                    self.work_offsets[step.index] = tuple(step.offset)
                     self._ui(self._on_step, step, where, f"work offset {WORK_OFFSET_NAMES[step.index]}")
                     self._ui(self._save_active_offset)
+                elif isinstance(step, SetTemporaryOffset):
+                    self.temporary_offset = tuple(step.offset) + (0.0,) * (len(ALL_AXES) - len(step.offset))
+                    cleared = not any(abs(v) > 1e-9 for v in step.offset)
+                    self._ui(self._on_step, step, where, "G92.1: temporary offset cleared" if cleared
+                             else f"G92 temporary offset {format_position(step.offset)}")
+                    self._ui(self._work_offset_changed)
                 elif isinstance(step, ToolChange):
                     new = "no tool" if step.tool == 0 else f"T{step.tool}"
                     old = "?" if self.current_tool is None else (
                         "no tool" if self.current_tool == 0 else f"T{self.current_tool}")
                     self._ui(self._on_step, step, where, f"tool change {old} -> {new}")
+                    back = self.position
                     self._change_tool(step.tool)
                     self.stop_event.wait(TOOL_CHANGE_TIME_S)
+                    setter = self.settings.tool_setter
+                    if (setter is not None and setter.auto_tool_zero and self.tool_setter_occurrence
+                            and step.tool not in (0, PROBE_TOOL) and not self.stop_event.is_set()):
+                        # MASSO Auto Tool Zero: measure the new tool, apply its length, go
+                        # back to the machining position (Z stays up) and continue
+                        self._ui(self._on_step, step, where, f"Auto Tool Zero T{step.tool}")
+                        try:
+                            length, touch_z = self._tool_zero_cycle(step.tool, setter)
+                        except ProbeContact as contact:
+                            raise RuntimeError(f"Auto Tool Zero: collision, {contact}") from contact
+                        except RuntimeError as exc:
+                            raise RuntimeError(f"Auto Tool Zero T{step.tool}: {exc}") from exc
+                        self._ui(self._tool_length_changed, f"{where}: T{step.tool} measured: "
+                                 f"length {length:.3f} mm (touch at machine Z{touch_z:+.3f}).")
+                        target = list(self.position)
+                        target[0], target[1] = back[0], back[1]
+                        self._move_machine(tuple(target), self.settings.rapid_feed)
+                        steps = steps[:index] + self._continue_from_here(step.line)
+                elif isinstance(step, Message):
+                    log.info("%s: MSG %s", where, step.text or "(clear)")
+                    if step.screen:
+                        self._ui(self._show_message, step.text)
+                    self._ui(self._on_step, step, where, f"MSG {step.text}" if step.text else "MSG cleared")
+                elif isinstance(step, Pause):
+                    if step.optional and not self.optional_stop:
+                        continue
+                    name = "M01 optional stop" if step.optional else "M00 program stop"
+                    self._ui(self._on_step, step, where, f"{name}: press Cycle Start to continue")
+                    self.hold_event.set()
+                    self._ui(self._update_controls)
+                    self._wait_while_held()
+                elif isinstance(step, ProgramEnd):
+                    if step.repeat != 1 and (step.repeat == 0 or runs < step.repeat) \
+                            and self.run_program is not None:
+                        runs += 1
+                        lines, _log = self.run_program
+                        log_new: dict[int, ModalState] = {}
+                        steps = self._compile(lines, self.position, log_new)
+                        self.run_modal = log_new
+                        self.run_program = (lines, log_new)
+                        index = 0
+                        total = "until stopped" if step.repeat == 0 else f"of {step.repeat}"
+                        self._ui(self.status.set, f"M30: run {runs} {total}.")
+                        continue
+                    self._ui(self._on_step, step, where, "program end")
+                    break
+                elif isinstance(step, CenterProbe):
+                    self._ui(self._on_step, step, where, f"G38.7 centre probing at F{step.feed:g}")
+                    rest = self._run_center_probe(step)
+                    steps = steps[:index] + rest
+                elif isinstance(step, Jump):
+                    # G28: the endless axis stands at a whole turn; its counter goes back
+                    self._drive(step.end)
+                    self.position = tuple(step.end)
+                    self._ui(self._show_position, self.position)
                 elif isinstance(step, (Move, Arc)):
                     if isinstance(step, Arc):
                         turn = "CCW" if step.sweep > 0 else "CW"
-                        shape = "helix" if step.end[2] != step.start[2] else "arc"
+                        shape = "helix" if step.end[step.plane[2]] != step.start[step.plane[2]] else "arc"
                         turns = f" x{step.turns:g}" if step.turns > 1 + 1e-9 else ""
                         kind = f"{shape} {turn}{turns} R{step.radius:g}"
                     else:
                         kind = "rapid" if step.rapid else "linear"
                     if isinstance(step, Probe):
-                        kind = "G38.2 probe" if step.must_touch else "G38.3 probe"
+                        kind = "G38.6 digitize" if step.digitize else "G38.2 probe"
                     unit = "deg" if is_rotary_only(step.start, step.end) else "mm"
-                    text = f"{kind} to {format_position(step.end)} ({step.length:.2f} {unit})"
+                    text = (f"{kind} to {format_position(self._work(step.end))} "
+                            f"({step.length:.2f} {unit})")
                     self._ui(self._on_step, step, where, text)
                     if isinstance(step, Probe):
-                        rest = self._run_probe_step(step, offset)
+                        rest = self._run_probe_step(step)
                         if rest is not None:
                             steps = steps[:index] + rest
                         continue
                     try:
-                        self._execute_move(step, offset)
+                        self._execute_move(step, zero)
                     except ProbeContact as contact:
                         raise RuntimeError(f"collision, {contact}") from contact
             if self.stop_event.is_set():
@@ -4160,13 +4555,25 @@ class CncControlApp:
             count_job = False
         self._ui(self._program_done, message, count_job)
 
-    def _run_probe_step(self, step: Probe, offset: tuple[float, ...]) -> list[Step] | None:
-        """G38.2 / G38.3. After a touch the rest of the program is compiled again
-        from where the probe stopped (returned); None when it did not touch."""
+    def _continue_from_here(self, line: int) -> list[Step]:
+        """The program after line, compiled again from where the machine is now (after a
+        probe touch, G38.7 or Auto Tool Zero at M06; worker thread)."""
+        if self.run_program is None:
+            return []
+        lines, modal_log = self.run_program
+        try:
+            return self._compile(lines, self.position, modal_log, first_line=line + 1,
+                                 initial_state=modal_log.get(line))
+        except NcError as exc:
+            raise RuntimeError(f"after line {self._editor_line(line)}: {exc}") from exc
+
+    def _run_probe_step(self, step: Probe) -> list[Step] | None:
+        """G38.2 / G38.6. After a touch the rest of the program is compiled again from
+        where the probe stopped (returned). No touch: alarm."""
         if self.current_tool != PROBE_TOOL:
             raise RuntimeError(f"G38 needs the probe T{PROBE_TOOL} in the spindle (T{PROBE_TOOL} M6).")
         try:
-            self._execute_move(step, offset)
+            self._execute_move(step, (0.0,) * len(self.position))
         except ProbeContact as contact:
             work = self._work(contact.position)
             direction = probe_touch_axis(step.start, step.end)
@@ -4174,17 +4581,69 @@ class CncControlApp:
                 self.program_touches.append((*direction, work))
             self._ui(self.probe_result.set, f"G38 touch at work {format_position(work)} mm "
                      f"(machine {format_position(contact.position)}).")
-            if self.run_program is None:
-                return []
-            lines, modal_log = self.run_program
+            if step.digitize:
+                self._write_probe_data(", ".join(f"{v:.5f}" for v in work[:3]))
+            return self._continue_from_here(step.line)
+        if self.stop_event.is_set():
+            return None
+        if step.digitize:
+            work = self._work()
+            self._write_probe_data(f"Probing error at: {work[0]:.5f}, {work[1]:.5f}")
+        name = "G38.6" if step.digitize else "G38.2"
+        raise RuntimeError(f"line {self._editor_line(step.line)}: probing alarm, {name} reached "
+                           "its target without touching.")
+
+    def _run_center_probe(self, step: CenterProbe) -> list[Step]:
+        """G38.7: touch +X, -X, +Y, -Y (each up to the soft limit) from the start, then
+        move to the centre; the rest of the program goes on from there."""
+        if self.current_tool != PROBE_TOOL:
+            raise RuntimeError(f"G38.7 needs the probe T{PROBE_TOOL} in the spindle (T{PROBE_TOOL} M6).")
+        centre = list(self.position)
+        for axis in (0, 1):
+            start = self.position[axis]
+            low, high = self.axis_limits[axis]
             try:
-                return self._compile(lines, work, modal_log, first_line=step.line + 1,
-                                     initial_state=modal_log.get(step.line))
-            except NcError as exc:
-                raise RuntimeError(f"after the probe touch: {exc}") from exc
-        if step.must_touch and not self.stop_event.is_set():
-            raise RuntimeError(f"line {step.line}: G38.2 reached its target without touching.")
-        return None
+                plus = self._touch(axis, 1, high - start, step.feed)
+                self._move_axis(axis, start)
+                minus = self._touch(axis, -1, start - low, step.feed)
+            except RuntimeError as exc:
+                raise RuntimeError(f"line {self._editor_line(step.line)}: probing alarm, G38.7 {exc}") from exc
+            centre[axis] = (plus + minus) / 2
+            self._move_axis(axis, centre[axis])
+        self._ui(self.probe_result.set, f"G38.7 centre at work {format_position(self._work())} mm "
+                 f"(machine {format_position(tuple(self.position))}).")
+        return self._continue_from_here(step.line)
+
+    def _write_probe_data(self, text: str) -> None:
+        """G38.6: one line into the probe data file (created when missing, else appended)."""
+        path = PROGRAMS_DIR / PROBE_DATA_FILE
+        try:
+            with path.open("a", encoding="utf-8") as file:
+                file.write(text + "\n")
+        except OSError as exc:
+            log.warning("probe data not written to %s: %s", path, exc)
+
+    def _show_message(self, text: str) -> None:
+        """MSG: a message box like the MASSO's, until OK or an empty MSG (Tk thread)."""
+        window = self.message_window
+        if not text:
+            if window is not None and window.winfo_exists():
+                window.destroy()
+            self.message_window = None
+            return
+        if window is None or not window.winfo_exists():
+            window = tk.Toplevel(self.root, bg=PANEL)
+            window.title("Message")
+            window.transient(self.root)
+            window.resizable(False, False)
+            window.message_label = label(window, "", YELLOW, 12, "bold", wraplength=360)
+            window.message_label.pack(padx=20, pady=(16, 8))
+            flat_button(window, "OK", window.destroy, width=10).pack(pady=(0, 14))
+            x = self.root.winfo_rootx() + 60
+            y = self.root.winfo_rooty() + 120
+            window.geometry(f"+{x}+{y}")
+            self.message_window = window
+        window.message_label.configure(text=text)
 
     def _execute_move(self, move: Move | Arc, offset: tuple[float, ...]) -> None:
         """Interpolate the move in real time at its feed (times the feed override)."""
@@ -4229,7 +4688,7 @@ class CncControlApp:
         self._update_controls()
         if not self.stop_event.is_set():
             self._highlight_line(None)
-        summary = probe_summary(self.program_touches, self._probe_radius(), self.work_offset)
+        summary = probe_summary(self.program_touches, self._probe_radius(), self.effective_offset)
         self.program_touches = []
         if summary:
             self.probe_result.set(summary)
@@ -4245,7 +4704,7 @@ class CncControlApp:
 
 
 def setup_log(path: Path = LOG_FILE) -> None:
-    """Log connection steps and errors to cnc_control.log in the app folder (500 kB,
+    """Log connection steps and errors to cnc_control.log in the work folder (500 kB,
     one older file kept): the window has no console, so this is what to send when
     the GUI does not work on another PC."""
     try:

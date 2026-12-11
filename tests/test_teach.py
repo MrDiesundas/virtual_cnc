@@ -28,7 +28,7 @@ class TeachTests(unittest.TestCase):
         self.assertEqual(lines, ["(Taught program)", "G90 G21 G54", "T1 M6", "G01 X1.000 Y2.000 Z0.000 F250",
                                  "M30"])
         steps = compile_program(lines, (0.0, 0.0, 10.0), ((-100, 100), (-100, 100), (-100, 100)))
-        self.assertEqual(steps[-1].end, (1.0, 2.0, 0.0))
+        self.assertEqual(steps[-2].end, (1.0, 2.0, 0.0))  # machine = work here; then M30
 
     def test_append_line(self) -> None:
         lines = new_program(HERE, "G55", None, 250)

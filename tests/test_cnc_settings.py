@@ -4,6 +4,7 @@ from pathlib import Path
 
 from virtual_cnc.cnc_settings import (
     CncSettings,
+    ToolSetter,
     default_model,
     load_settings,
     save_machine,
@@ -11,6 +12,8 @@ from virtual_cnc.cnc_settings import (
     save_home,
     save_offset_name,
     save_orientation,
+    save_parking,
+    save_tool_length,
     save_work_offset,
     set_ini_value,
 )
@@ -27,7 +30,7 @@ class SettingsTests(unittest.TestCase):
         app_folder = Path(__file__).resolve().parents[1] / "app_virtual_cnc"  # what a release ships
         machine_folder = app_folder / "nc_machines" / "optimill_bf20"
         expected = {"3axis": (239.2, 101.0617, -230.216, 0.0, 0.0),
-                    "5axis": (351.696, 74.068, -195.216, 0.0, 0.0)}
+                    "5axis": (351.696, 74.068, -225.216, 0.0, 0.0)}
         for machine, offset in expected.items():
             settings = load_settings(machine_folder / f"cnc_settings_{machine}.ini")
             self.assertEqual(
@@ -127,7 +130,7 @@ class SettingsTests(unittest.TestCase):
         path = write_settings("[work_offset]\ng54_x_mm = 5\n")
         settings = load_settings(path)
         self.assertEqual(settings.active_offset, 0)
-        self.assertEqual(settings.work_offsets[1:], [(0, 0, 0, 0, 0)] * 5)
+        self.assertEqual(settings.work_offsets[1:], [(0, 0, 0, 0, 0)] * 105)  # G55 .. G54.1 P100
         save_work_offset(path, (1, 2, 3), 2)  # G56
         save_active_offset(path, 2)
         settings = load_settings(path)
@@ -138,12 +141,43 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "G54 to G59"):
             load_settings(write_settings("[work_offset]\nactive = G60\n"))
 
+    def test_extended_offsets_and_parking(self) -> None:
+        path = write_settings("[work_offset]\ng54_1_p50_x_mm = 7\nactive = G54.1  P50\n")
+        settings = load_settings(path)
+        self.assertEqual(settings.active_offset, 55)  # G54.1 P50
+        self.assertEqual(settings.work_offsets[55], (7, 0, 0, 0, 0))
+        save_active_offset(path, 6)
+        self.assertIn("active = G54.1 P1", path.read_text(encoding="utf-8"))
+        self.assertIsNone(settings.parking)
+        save_parking(path, (400, 170, -50))
+        self.assertEqual(load_settings(path).parking, (400, 170, -50))
+
+    def test_tool_setter_and_tool_lengths(self) -> None:
+        self.assertIsNone(load_settings(write_settings("[home]\nx_mm = 1\n")).tool_setter)
+        path = write_settings("[tool_setter]\nx_mm = 39.2\ny_mm = 96\nz_safe_mm = -190\n"
+                              "feed_mm_per_min = 500\ngauge_z_mm = -322.3\n")
+        settings = load_settings(path)
+        self.assertEqual(settings.tool_setter, ToolSetter(39.2, 96, -190, 500, -322.3))
+        self.assertEqual(settings.tool_setter.tool_offsets({4: 105.0, 3: 70.0}), {4: 30.0, 3: -5.0})
+        path2 = write_settings("[tool_setter]\nx_mm = 1\ny_mm = 1\nz_safe_mm = 1\nfeed_mm_per_min = 1\n"
+                               "gauge_z_mm = 1\nauto_tool_zero = yes\nreference_length_mm = 60\n")
+        setter = load_settings(path2).tool_setter
+        self.assertTrue(setter.auto_tool_zero)
+        self.assertEqual(setter.reference_length, 60)
+        self.assertEqual(settings.tool_lengths, {})
+        save_tool_length(path, 4, 105.01234)
+        save_tool_length(path, 1, 75)
+        self.assertEqual(load_settings(path).tool_lengths, {4: 105.0123, 1: 75.0})
+        with self.assertRaisesRegex(ValueError, "gauge_z_mm"):
+            load_settings(write_settings("[tool_setter]\nx_mm = 1\ny_mm = 1\nz_safe_mm = 1\n"
+                                         "feed_mm_per_min = 1\n"))
+
     def test_offset_names_and_home(self) -> None:
         path = write_settings("[home]\n# top\nz_mm = 0\n")
         save_offset_name(path, 1, "  Vise   2 ")
         save_home(path, (10, 20, -5))
         settings = load_settings(path)
-        self.assertEqual(settings.offset_names, ("", "Vise 2", "", "", "", ""))
+        self.assertEqual(settings.offset_names[:6], ("", "Vise 2", "", "", "", ""))
         self.assertEqual((settings.home_x, settings.home_y, settings.home_z), (10, 20, -5))
         self.assertIn("# top", path.read_text(encoding="utf-8"))
         with self.assertRaises(ValueError):

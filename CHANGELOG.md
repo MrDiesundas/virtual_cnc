@@ -4,6 +4,65 @@ Virtual CNC Control: a MASSO G3 style control screen that drives the Optimill BF
 model in SolidCraft. The version and release date are shown in the window title and
 on the F1 SETUP page.
 
+## 1.8.0 (2026-12-11)
+
+The manual `CNC_Control_Manual_1.8.pdf` (in the release folder) shows the tool setter,
+Auto Tool Zero on F4, Opt Stop in the top bar and the new feed override range.
+
+### G-codes and M-codes as on the MASSO G3
+- The interpreter was rewritten after the MASSO documentation ("Supported G-codes",
+  "Supported M-codes"), so programs behave as on the real control. New: G17/G18/G19
+  planes, R arcs, G28, G30 parking, G38.6 digitizing (`MASSO Probe data.txt`), G38.7
+  centre probe, G40/G41/G42 cutter compensation, G53, G54.1 P1..P100, G68/G69
+  rotation, G73/G81/G82/G83 drilling cycles with G80/G98/G99, G92/G92.1, G93/G94/G95,
+  U V W, M00/M01 (Opt Stop: Ctrl+O or the top bar), M06.1, M07..M11, M62..M66,
+  M85/M86, M98/M99 sub-programs, M30 L repeats, MSG messages, G10 L2.1/L20/L20.1.
+- **A line the MASSO cannot run is skipped**, as the MASSO does: unknown codes and
+  words, `;` comments, `/`, nested comments, A/B on a 3-axis machine and so on. The
+  status line names the skipped lines. Soft limits and tools missing from the model
+  still stop the program before it starts.
+- Changed to match the MASSO (check your own programs):
+  - `G4 P` is in milliseconds (was seconds).
+  - `G38.2` targets are machine coordinates; `G38.3` is not a MASSO code and is skipped.
+  - `M6` no longer lifts Z: put `G53 G0 Z0` before it. `M6` with the same tool is ignored.
+  - `G10` changes a work offset only until the next start; it is not saved.
+- The example programs use machine targets for G38.2 and `G53 G0 Z0` before each
+  tool change. New `3axis_probe_and_drill.nc`: probes the top, left and front edge of
+  the 100 x 90 x 80 mm part, sets G54 with `G10 L2.1` and drills the centre with T4,
+  so each part of a series is probed.
+- F4 shows G54.1 P1..P100 and the G30 parking position (`[parking]` in the settings
+  file).
+
+### Tool setter and Auto Tool Zero
+- The 3-axis model has a tool setter on the middle T-slot (`tool_setter.sc`: Ø55 base,
+  Ø20 pad 63 mm high, cable to the back). Touching its top stops the drive, as the
+  MASSO tool setter input does: the control keeps a contact set "tool setter" of the
+  setter and the tool in the spindle.
+- F4 **Auto Tool Zero** measures the selected tool's length on it (spindle nose to tip)
+  and saves it in `[tool_lengths]`; the new column Measured shows it. Settings in
+  `[tool_setter]` of `cnc_settings_3axis.ini` (X Y position, safe Z, feed, gauge Z).
+- Tool lengths are applied as on the MASSO (no G43): a measured tool moves Z by its
+  length minus `reference_length_mm` (75 mm, the probe T1 and T2). With
+  `auto_tool_zero = yes` every M06 measures the new tool on the setter (not T1) and the
+  program goes on with its length. `3axis_probe_and_drill.nc` no longer adds T4's extra
+  30 mm itself (`G10 L2.1 P1 Z20` removed).
+- The 5-axis model has the tool setter too, right of the trunnion (235 mm right of the
+  table centre). Its G54 and the 5-axis programs now give the A/B pivot for the 75 mm
+  reference tool (Z-225.216) instead of per tool (T4 Z-195.216, T5 Z-215.216): M06
+  measures T4 and T5 and adds their length.
+- New example `3axis_boss_probe_mill_hole.nc`: probes the four sides and the top with
+  T1, sets G54, T2 M6 (measured), helix-mills a 20 mm hole 5 mm deep.
+
+### Teach Position at the end of the travel
+- Teach Position after Go to Work Origin: the taught Z (the top of the travel,
+  machine Z0) could come out a few ten-thousandths of a mm above the travel and stopped
+  the program ("outside the travel"). A move or G38.2 target up to 0.001 mm (0.001°)
+  beyond a travel end now ends on it.
+
+### Feed override up to 5000 %
+- The F2 feed override goes from 10 % to 5000 %, with quick buttons x10 and x50, so
+  long programs can be watched quickly (rapids keep the G00 rate).
+
 ## 1.7.0 (2026-12-06)
 
 The manual `CNC_Control_Manual_1.7.pdf` (in the release folder) shows the new probing

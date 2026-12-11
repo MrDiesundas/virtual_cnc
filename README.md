@@ -20,8 +20,7 @@ app_virtual_cnc/     the defaults: exactly what a release ships in defaults\ (ed
   nc_tools/          tool data (*.tol, *.txt) and tool models (T<n>.sc), for all machines
 dev_install/         not in git: a Python start uses it like an unzipped release
   defaults/          refreshed from app_virtual_cnc at every start
-machine_cad/         CAD sources, never shipped (BF20 obj/FCStd, spindle, and
-  cnc_cpl/           the small test machine: cnc_cpl.sc with its linked part files)
+cad/                 not in git: CAD sources (the A axis assembly), never shipped
 packaging/           CNC_Control.spec, build_release.ps1, copy_defaults.ps1
 releases/            built releases (CNC_Control_<version>\ and .zip)
 build/               PyInstaller work files
@@ -150,7 +149,7 @@ control, rename or delete the work folder, start again.
 
 `defaults_installed.json` in the work folder records what was copied. To upgrade,
 unzip the new release over the old folder (or into a new one): it only brings the
-exe, the changelog, the manual (`CNC_Control_Manual_1.7.pdf`) and `defaults\`; the work folder is not touched. Files from a release before 1.6.0 (no `defaults\` yet) count as
+exe, the changelog, the manual (`CNC_Control_Manual_1.8.pdf`) and `defaults\`; the work folder is not touched. Files from a release before 1.6.0 (no `defaults\` yet) count as
 changed by the user, so nothing is overwritten. Settings that a newer version adds
 use their built-in default while the user's settings file lacks them.
 
@@ -184,27 +183,68 @@ the folder the open and save dialogs start in) and the tool files in `nc_tools\`
 `joint_control.py` is the first single-axis test app (X only, small test machine);
 it is no longer used by the GUI except for its control-channel client.
 
-The interpreter (`nc_interpreter.py`) follows RS-274/NGC G-code for X, Y and Z and
-the rotary axes A and B (a block with several axes moves in a straight line at the
-path feed): G0 (rapid), G1 with F in units per minute, G2/G3 arcs (I/J centre offsets,
-full circles when the end point equals the start; XY plane; a Z word makes
-a helix and P sets the number of turns), G38.2/G38.3 (probe), G4 P (seconds),
-G54..G59 (work offsets), G10 L2 P0..P6 (set a work offset; P0 = the active one),
-G20/G21, G90/G91, M2/M30, comments, `%` and `/` block delete.
+The interpreter (`nc_interpreter.py`) follows the G-code set of the **MASSO G3** mill
+(docs.masso.com.au, "Supported G-codes" and "Supported M-codes"), so a program that
+runs here runs the same way on a MASSO:
+
+| Code | What it does |
+|---|---|
+| G00 / G01 | rapid / linear move at F; U V W are incremental X Y Z |
+| G02 / G03 | arcs in the selected plane: centre I J K (always incremental) or R (up to 90°); the third axis makes a helix |
+| G04 P | dwell, **P in milliseconds** |
+| G10 L2 / L2.1 P0..P6 | set G54..G59 (P0 = the active one): L2 to the machine values given, L2.1 to the current position shifted by the values |
+| G10 L20 / L20.1 P1..P100 | the same for G54.1 P1..P100 |
+| G17 / G18 / G19 | plane XY / ZX / YZ |
+| G20 / G21 | inch / mm |
+| G28 | rapid to the home position (Z first); with axis words: to that work point first, then only those axes home |
+| G30 | rapid to the parking position (Z up, X Y A B, then Z down) |
+| G38.2 | straight probe, **target in machine coordinates**; no touch = alarm |
+| G38.6 | digitizing probe (work coordinates); the touch goes into `nc_programms\MASSO Probe data.txt` |
+| G38.7 | centre probe: +X, −X, +Y, −Y up to the soft limits, then to the centre |
+| G40 / G41 / G42 | cutter compensation off / left / right (radius from the tool table; P adds to it) |
+| G53 | this line's G00/G01 in machine coordinates |
+| G54..G59, G54.1 P1..P100 | select a work offset |
+| G68 X Y R / G69 | rotate the toolpath / cancel |
+| G73 G81 G82 G83, G80 | drilling cycles (R, Z, Q peck, P dwell ms, K repeats) / cancel; G98 / G99 retract to the start Z / the R plane |
+| G90 / G91 | absolute / incremental |
+| G92 / G92.1 | temporary work offset / cancel |
+| G93 / G94 / G95 | inverse time / per minute / per revolution feed |
+| M00 / M01 | stop / optional stop (only with **Opt Stop** on: Ctrl+O or click it in the top bar) |
+| M02 / M30 (L) | program end (L = repeat the program) |
+| M03 M04 M05, M07 M08 M09 | spindle, mist / flood / coolant off |
+| M06 (T before it), M06.1 | tool change, tool unload. **M06 moves no axis**: go to a safe height first (`G53 G0 Z0`) |
+| M10 / M11 | clamp close / open (no move while open) |
+| M62..M65 P, M66 | outputs; wait for an input (the simulation has no inputs: all are low) |
+| M85 / M86 | door open / close |
+| M98 P L / M99 | call sub-program `<P>.nc` from the program's folder L times / return (5 levels) |
+| MSG text | message window until OK (also MSG_S, MSG_W, MSG_SW) |
+
 A and B are in degrees: with X/Y/Z in the same block F is the speed along the X/Y/Z
 path and A/B follow; a move of A/B alone runs at F (G0: the rapid feed) in degrees per
-minute. They are not allowed in G2/G3 or G38 blocks. The whole program
-is checked first: errors and moves outside the travel stop it before it starts.
+minute.
+
+**Lines it cannot run are skipped, as on the MASSO** ("MASSO skips any line of G-code
+it can't run"): unknown G or M codes, words the MASSO doesn't know (e.g. `H`, `E`,
+`G43`, `G38.3`, `G61`), lathe, plasma and laser codes, `;` comments, `/` block
+delete, nested or unclosed comments, non-ASCII characters, an A or B word on a
+3-axis machine, arcs that don't fit. Nothing of such a line takes effect and the
+program goes on with the next line. The status line names the skipped lines when the
+program is loaded or started, so you can fix them. Two things stop the program before
+it starts instead: a move outside the travel (soft limits) and a tool that has no body
+in the CAD model. `G10` changes an offset only until the next start (it isn't saved),
+as on the MASSO. A move that ends less than 0.001 mm (or 0.001°) beyond a travel
+end ends on it: that is the rounding of a 3-decimal value, so a taught position at the
+end of the travel (e.g. Z after Go to Work Origin, machine Z0) can be run again.
 
 The screen is laid out like a MASSO G3 control: F1 SETUP (connect, settings),
 F2 PROGRAM & MDI (2D toolpath view, DRO, feed/tool, spindle and machine boxes,
-active G codes, G-code list with feed override 20-150 %, Cycle Start / Feedhold /
+active G codes, G-code list with feed override 10-5000 %, Cycle Start / Feedhold /
 Rewind / Single Block / Jump to Line / Go to Work Origin / Teach Position / MDI), F3 JOG & PROBING (same
 screen with the jog panel: Step mode 1/0.5/0.1/0.01 mm or Continuous mode while a button
 is held, jog feed 1-100 % of G00, X/Y/Z +/- buttons, HOME held 3 s, probe lamp and
 probing cycles), F4 TOOLS & OFFSETS (above: the tool
 table from `nc_tools\` and the CAD model, load or create a tool; below: the work offsets
-G54..G59 with name, X Y Z (A B) and Home, double-click to edit, make one active or set
+G54..G59 and G54.1 P1..P100 with name, X Y Z (A B), Home and Parking (G30), double-click to edit, make one active or set
 it to the current position), F5 (not simulated) and F6 LOAD FILE (file list and editor; New, Save, Save As..., Clear = unload the
 program without saving).
 Two screen layouts, switched on F1 SETUP (saved as `[screen] orientation` in
@@ -226,7 +266,7 @@ view left, the G code (or jog panel) with its buttons right.
 MASSO: readouts with ZERO above feed and tool, rows in the MACHINE box and A-/A+,
 B-/B+ jog buttons (steps and jog feed in degrees). They drive the revolute joints
 `a-axis` and `b-axis` of the 5-axis model (`_optimill_bf20_5axis_cpl.sc`); a model without
-them is a 3-axis machine: A and B are dimmed and A/B words in a program are an error.
+them is a 3-axis machine: A and B are dimmed and a line with A or B words is skipped.
 Their limits come from the joints (A ±120°, B endless). HOME turns A and B to 0;
 Go to Work Origin leaves them. G54 has A and B too (`g54_a_deg`, `g54_b_deg`).
 `nc_programms\5axis_drill_6_holes.nc` drills the 6 inclined holes of the 5-axis
@@ -243,7 +283,7 @@ Axis Zero: the X/Y/Z ZERO buttons beside the DRO make the current position the w
 coordinates, the MACHINE box machine coordinates; programs and MDI run in work
 coordinates. The offset is saved in `[work_offset]` of the machine's settings file.
 Keys: F1-F6, Ctrl+S Cycle Start (Save while typing in the editor), Esc Feedhold,
-Ctrl+R Rewind, Ctrl+M MDI.
+Ctrl+R Rewind, Ctrl+M MDI, Ctrl+O Opt Stop (M01) on/off.
 
 The NC program is edited on F6 (New, Save, Save As); Cycle Start uses
 the editor's current text. **Home** moves to the home position at rapid speed: Z up first, then X/Y
@@ -266,7 +306,7 @@ design, relative to the settings file's folder: `_optimill_bf20_3axis_cpl.sc`
 (Optimill BF20, 3 axis) or `_optimill_bf20_5axis_cpl.sc` (with the A/B trunnion
 table, 5 axis) in `nc_machines\optimill_bf20\`. Both use the same light part files in
 that folder (linked, rigid). Without a `model` line `_<machine>_<config>_cpl.sc` is
-used. The small test machine `machine_cad\cnc_cpl\cnc_cpl.sc` (X 0..100, Y 0..80,
+used. The small test machine `OLD\machine_cad\cnc_cpl\cnc_cpl.sc` (X 0..100, Y 0..80,
 Z −100..0, G54 X48 Y24.877 Z−36) can be used as a machine of its own: copy it with
 its linked part files into `nc_machines\cnc_cpl\` and add a `cnc_settings_3axis.ini`
 with `model = cnc_cpl.sc`. The GUI reads the travel from the slider limits of the `x-axis`, `y-axis`
@@ -279,8 +319,9 @@ Restart the GUI after changing the model by hand.
 Each settings file holds the G00 rapid feed (5000 mm/min), the G01 default
 feed used until a program sets F (250 mm/min), the home position (machine
 X, Y and Z in mm; default 0, 0, 0), the work offsets G54..G59 (`[work_offset]`
-`g54_x_mm`..`g59_b_deg`, missing ones are 0) with the active one (`active = G54`), and
-the model.
+`g54_x_mm`..`g59_b_deg`, and G54.1 P1..P100 as `g54_1_p1_x_mm`..; missing ones are 0)
+with the active one (`active = G54`), the G30 parking position (`[parking]` `x_mm`
+`y_mm` `z_mm`; without it G30 goes home), and the model.
 It is read when the GUI starts.
 
 **Tool change:** tools are bodies named `T<number>` in the model, each fixed rigidly to
@@ -288,9 +329,10 @@ the spindle by a joint "tool-holder T<number>". Since 1.6.2 every tool is a file
 own, `nc_tools\T<number>.sc` (T1 .. T5), linked into the machine models,
 so all machines use the same tools. A tool file's origin is the gauge line (the spindle
 nose) on the tool axis, Z up: the holder (Ø32 × 45 mm) from Z−45 to Z0, the cutter
-below it. A machine model places each tool with its origin on the spindle nose. `T3 M6` first rapids Z up to
-the home Z (the tool change height), then shows `T3` and hides every other tool;
-`T0 M6` empties the spindle. A T number that has no body in the model stops the
+below it. A machine model places each tool with its origin on the spindle nose. `T3 M6` shows
+`T3` and hides every other tool; like the MASSO it moves no axis, so programs go up
+first (`G53 G0 Z0`). `M6.1` (or `T0 M6`) empties the spindle; `M6` with the tool
+already in the spindle is ignored. A T number that has no body in the model stops the
 program before it starts. There is no tool length compensation yet: Z is the
 spindle position, so a shorter tool's tip is higher. `3axis_tool_change.nc` is a test
 program (square with T2, circle with T3, back to T2).
@@ -368,16 +410,58 @@ probe signal.
     A cycle always uses the values in the window.
   - Click any cycle while one runs to stop it.
   - With 100 mm/min the cycles find the work piece's edges within about 0.07 mm.
-- `G38.2` / `G38.3` in programs and MDI: straight probe move at F towards X/Y/Z,
-  stopping at the touch (G38.2 aborts the program when nothing is touched). The rest
-  of the program continues from where the probe stopped. They need T1 in the spindle.
-  At the end of the run the status line and the probing dialog show what was probed
-  (work coordinates): the top, and for touches from both sides of X or Y the centre
-  (also in machine coordinates) and the width; G54 is not changed (there are no
-  variables). `3axis_probe_test.nc` probes the top and left edge, `3axis_probing_center.nc`
-  the top and the X and Y centre of the 100 × 90 × 80 mm work piece.
+- `G38.2` in programs and MDI: straight probe move at F towards the **machine**
+  position X/Y/Z (as on the MASSO, not work coordinates), stopping at the touch; no
+  touch is an alarm that stops the program. The rest of the program continues from
+  where the probe stopped. `G38.6` probes in work coordinates and writes each touch
+  into `nc_programms\MASSO Probe data.txt`; `G38.7` finds the centre of a bore.
+  They need T1 in the spindle and G94. At the end of the run the status line and the
+  probing dialog show what was probed (work coordinates): the top, and for touches
+  from both sides of X or Y the centre (also in machine coordinates) and the width.
+  `3axis_probe_test.nc` probes the top and left edge, `3axis_probing_center.nc` the
+  top and the X and Y centre of the 100 × 90 × 80 mm work piece.
 - With T1 in the spindle, any other move that touches the work piece stops the program
   as a collision.
+- **Probing in a program (series of parts):** after a `G38.2` touch,
+  `G10 L2.1 P1 X52` sets G54 X to the current (touch) position + 52 mm, so the work
+  zero lies 52 mm right of the touch (the left edge of a 100 mm part, ball radius 2).
+  `3axis_probe_and_drill.nc` probes each 100 × 90 × 80 mm part (top, left and front
+  edge), sets G54 and drills the centre with T4; the part must lie within about 10 mm
+  of the last one. Without tool length compensation it sets G54 Z for T4's extra
+  30 mm (`G10 L2.1 P1 Z20` with the probe 10 mm above the top). Like the MASSO the
+  new G54 is not saved.
+
+**Tool setter and Auto Tool Zero (as on the MASSO):** both BF20 models have a tool
+setter (`tool_setter.sc`, Ø55 base, Ø20 orange pad 63 mm above the table) on the middle
+T-slot, fixed to the table: the 3-axis 200 mm left of the table centre (machine X39.196
+Y96.065 over the pad), the 5-axis 235 mm right of it, beside the trunnion (X474.196
+Y96.065; tilting A past about +70° swings a large part over it, which the simulation
+does not check). When the control connects it finds the setter (a part whose
+file is named `tool_setter*.sc`) and keeps a contact set "tool setter" of the setter and
+the tool in the spindle (it creates the set when the model lacks it; hidden tools would
+touch too, so only the loaded one is in it). The set "probe" is then on only while T1 is
+loaded. A tool touching the setter stops the drive: that is the tool setter input. In
+a program or while jogging that is a collision. **F4 Auto Tool Zero** measures the
+selected tool (it loads it first): Z up to the home Z, X Y over the setter, rapid down
+to the safe Z, probe down at the Tool Zero Feedrate, back off 1 mm, touch again at
+30 mm/min, Z up. The length (spindle nose to tip) goes into the F4 column **Measured**
+and into `[tool_lengths]` of the settings file (`t2_mm = 75.0000`). No touch down to the
+end of the Z travel, or a touch on something else, stops it with a message. The settings
+are in `[tool_setter]` (MASSO F1 "Auto Tool Zero Settings"): `x_mm`, `y_mm` (the pad
+centre, machine), `z_safe_mm` (keep it above the longest tool), `feed_mm_per_min` and
+`gauge_z_mm`, the machine Z where the spindle nose would sit on the pad (length = touch
+Z − gauge_z_mm; calibrated with T1, 75 mm). Without the section or the part the button
+stays off.
+**Tool lengths are applied as on the MASSO** (no G43): a measured tool gets the Z offset
+*its length − `reference_length_mm`* (75: T1 and T2, the tools the work offsets are set
+with) while it is in the spindle; the DRO, the ZERO buttons, G10 L2.1 and G92 use the
+tool tip. A tool that was never measured gets none. With `auto_tool_zero = yes`
+(MASSO "Enable Auto Tool Zero") every `M06` in a program measures the new tool on the
+setter (not the probe T1), goes back to X/Y where it was (Z stays up) and the rest of
+the program runs with its length. `3axis_boss_probe_mill_hole.nc` probes the four sides
+and the top of the work piece with T1, sets G54, changes to T2 (measured) and mills a
+20 mm hole 5 mm deep (helix). MASSO has no variables, so G54 X/Y come from one edge and
+the nominal size; the status line shows the measured centre and width to check it.
 
 `tests\default.nc` is a sample helix like a thread around the current position:
 radius 10 mm, 4 clockwise turns, 2 mm down per turn (8 mm), F800; then back to
@@ -397,7 +481,7 @@ goes OFFLINE and connects again when SolidCraft is back. Waits are long for slow
 PCs: 3 min for the control channel, 5 min for the model, 10 s per request
 (constants at the top of `cnc_control.py`).
 
-**Log:** `cnc_control.log` in the app folder records the start (version, Windows
+**Log:** `cnc_control.log` in the work folder records the start (version, Windows
 version, screen), each connection step with its time, link changes and errors
 (500 kB, one older file kept as `cnc_control.log.1`). It is not part of a release.
 Ask for it when the GUI does not work on another PC.

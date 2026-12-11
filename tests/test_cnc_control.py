@@ -11,7 +11,10 @@ from virtual_cnc.cnc_control import (
     CncControlApp,
     candidate_ports,
     find_running_solidcraft,
+    find_occurrences,
+    find_tool_setter,
     find_tools,
+    tool_length_from_touch,
     HolderGeometry,
     find_slider_index,
     home_moves,
@@ -29,6 +32,7 @@ from virtual_cnc.cnc_control import (
     read_joint_limits,
     run_start_script,
 )
+from virtual_cnc.cnc_settings import CncSettings
 from virtual_cnc.joint_control import PORT_RANGE
 from virtual_cnc.nc_interpreter import Move
 
@@ -333,6 +337,29 @@ class FindToolsTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+class ToolSetterTests(unittest.TestCase):
+    INSPECTION = {"joints": [
+        {"name": "tool-holder T2",
+         "a": {"component_name": "spindle_light", "occurrence_name": "spindle_light:1"},
+         "b": {"component_name": "T2", "occurrence_name": "T2:1"}},
+        {"name": "tool-setter-mount",
+         "a": {"component_name": "tool_setter", "occurrence_name": "tool_setter:1"},
+         "b": {"component_name": "x_sled_light", "occurrence_name": "x_sled_light:1"}},
+        {"name": "broken", "a": None},
+    ]}
+
+    def test_occurrences_and_the_tool_setter(self) -> None:
+        occurrences = find_occurrences(self.INSPECTION)
+        self.assertEqual(occurrences["T2"], "T2:1")
+        self.assertEqual(find_tool_setter(occurrences), "tool_setter:1")
+        self.assertIsNone(find_tool_setter({"T2": "T2:1"}))
+        self.assertEqual(find_occurrences(None), {})
+
+    def test_tool_length(self) -> None:
+        # the T1 probe of the BF20 model (75 mm, nose to tip) touches at Z-247.2086
+        self.assertEqual(tool_length_from_touch(-247.2086, -322.2086), 75.0)
+
+
 class ToolpathViewTests(unittest.TestCase):
     def test_tiny_canvas_draws_without_endless_redraw(self) -> None:
         # A canvas not laid out yet (hidden page, withdrawn window) is 1 px wide: the
@@ -353,6 +380,10 @@ class ToolpathViewTests(unittest.TestCase):
             view.running = False
             view._work = lambda position=None: (-50.0, 5.0, 0.0, 0.0, 0.0)  # wide, flat view
             view._work_limits = lambda: ((-350, 130), (-75, 100), (-280, 0))
+            view.work_offsets = [(0.0,) * 5]
+            view.active_offset = 0
+            view.temporary_offset = (0.0,) * 5
+            view.settings = CncSettings()
             view._draw_view()
             self.assertGreater(view.transform[0], 0)
             x, y = view._to_canvas(-50.0, 5.0)
